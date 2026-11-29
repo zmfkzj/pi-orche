@@ -133,12 +133,14 @@ async function setup(fixture: Fixture, script: Response[], extensions: Extension
   session.subscribe(event => events.push(event));
   return { session, runtime, host, fixture, requests, hooks, order, events, responseHook: fixture.provider !== "google", executions: () => executions, guards: () => guards };
 }
-function assertHooks(h: Awaited<ReturnType<typeof setup>>, requests: number, raw: number, successful = requests) {
+/** `statuses`: the HTTP status of every request, in order (default: all succeed). */
+function assertHooks(h: Awaited<ReturnType<typeof setup>>, requests: number, raw: number, statuses: number[] = Array(requests).fill(200)) {
   expect(h.requests).toHaveLength(requests);
   expect(h.hooks).toMatchObject({ context: requests, system: requests, payload: requests, headers: requests });
   expect(h.hooks.modelHeaders).toEqual(Array(requests).fill("model"));
-  // Pi 1.3's Google adapter has no onResponse; the other adapters invoke it only after successful HTTP setup.
-  expect(h.hooks.responses).toEqual(h.responseHook ? Array(successful).fill(200) : []);
+  // Pi 1.6.1+ (#12376): OpenAI, Anthropic and Google adapters also report HTTP error responses and every retried attempt.
+  // Google's adapter reports only failed attempts (pi-ai retryGoogleRequest's onErrorResponse); its success has no response.
+  expect(h.hooks.responses).toEqual(h.responseHook ? statuses : statuses.filter(status => status >= 400));
   expect(h.hooks.raw).toHaveLength(raw);
   for (const [index, request] of h.requests.entries()) {
     if (h.fixture.provider === "google") expect(request.body.generationConfig).toMatchObject({ temperature: (index + 1) / 10 });
@@ -226,7 +228,7 @@ describe("Pi 1.3 builtin transports in inherited worker sessions (loopback, not 
     const response = fixture.response();
     const h = await setup(fixture, [{ status: 503, body: '{"error":{"message":"Service unavailable","type":"overloaded_error","code":503}}' }, response]);
     await h.session.prompt("Retry safely");
-    assertHooks(h, 2, response.events, 1);
+    assertHooks(h, 2, response.events, [503, 200]);
     expect(endings(h)).toEqual(["error", "stop"]);
     expect(h.events.filter(event => event.type === "auto_retry_start")).toHaveLength(1);
     expect(h.events.filter(event => event.type === "auto_retry_end")).toHaveLength(1);
@@ -238,7 +240,7 @@ describe("Pi 1.3 builtin transports in inherited worker sessions (loopback, not 
     const error = { status: 503, body: '{"error":{"message":"Service unavailable","type":"overloaded_error","code":503}}' };
     const h = await setup(fixture, [error, error]);
     await h.session.prompt("Fail within the retry budget");
-    assertHooks(h, 2, 0, 0);
+    assertHooks(h, 2, 0, [503, 503]);
     expect(endings(h)).toEqual(["error", "error"]);
     expect(h.events.filter(event => event.type === "auto_retry_start")).toHaveLength(1);
     expect(h.events.filter(event => event.type === "auto_retry_end")).toMatchObject([{ success: false }]);
@@ -254,7 +256,7 @@ describe("Pi 1.3 builtin transports in inherited worker sessions (loopback, not 
     await retry.promise;
     await h.session.abort();
     await prompt;
-    assertHooks(h, 1, 0, 0);
+    assertHooks(h, 1, 0, [503]);
     expect(endings(h)).toEqual(["error"]);
     expect(h.events.filter(event => event.type === "auto_retry_end")).toHaveLength(1);
     expect(settled(h)).toHaveLength(1);
