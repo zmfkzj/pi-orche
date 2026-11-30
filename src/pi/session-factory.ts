@@ -30,7 +30,7 @@ import { ensurePrivateDir, ensurePrivateFile } from "../agent/private-files.js";
 import type { createAssignmentProjector } from "./context-projection.js";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { IMAGE_CONTEXT_LIMITS, planImageContext } from "./image-context.js";
-import { createCacheAnchorState, isCacheControlLimitError, withCacheAnchor, type CacheAnchorState } from "./cache-anchor.js";
+import { chooseCacheAnchor, commitCacheAnchor, createCacheAnchorState, isCacheControlLimitError, resetCacheAnchor, withCacheAnchor, type CacheAnchorState } from "./cache-anchor.js";
 import { lengthRecoveryHandlers, type LengthRecoveryOptions } from "./length-recovery.js";
 import { outputCapHandler, withSummaryOutputCap } from "./output-cap.js";
 import { cliproxyToolStrictPayload } from "./cliproxy-tool-strict.js";
@@ -366,8 +366,12 @@ function createWorkerHygieneExtension(options: SessionOptions, getSession: () =>
     return outputCap({ payload: safe ?? payload }) ?? safe;
   };
   const messageEnd = (event: { message: AgentMessage }) => {
-    // The provider refused the anchor's marker budget: stop anchoring in this session, so the retry goes through.
-    if (event.message.role === "assistant" && event.message.stopReason === "error" && isCacheControlLimitError(event.message.errorMessage)) anchors.disabled = true;
+    if (event.message.role === "assistant") {
+      // The provider answered: the anchor this request marked is cached, so the next request may hand over from it.
+      if (event.message.stopReason !== "error" && event.message.stopReason !== "aborted") commitCacheAnchor(anchors);
+      // The provider refused the anchor's marker budget: stop anchoring in this session, so the retry goes through.
+      else if (event.message.stopReason === "error" && isCacheControlLimitError(event.message.errorMessage)) anchors.disabled = true;
+    }
     length.message_end(event as never);
     return unknownTool(event as never);
   };
@@ -395,6 +399,8 @@ function createWorkerHygieneExtension(options: SessionOptions, getSession: () =>
       ["message_end", [messageEnd as never]],
       ["tool_call", [toolCall as never]],
       ["session_before_compact", [length.session_before_compact as never]],
+      // A compaction rewrites the request from its start: no earlier anchor boundary can be read back.
+      ["session_compact", [(() => resetCacheAnchor(anchors)) as never]],
       ["agent_before_settle", [length.agent_before_settle as never]],
       ["before_provider_request", [beforeProviderRequest as never]],
       ["tool_result", [toolResult as never]],
@@ -426,14 +432,15 @@ function createGuardExtension(guard: ToolGuard): Extension {
 }
 /**
  * Never persisted: assignment clears and rolling image limits leave raw agent/session history intact. Each projected request
- * also records where its image cache anchor goes (image-context.ts); the worker hygiene's payload hook marks it (cache-anchor.ts).
+ * also chooses its image cache anchor (image-context.ts plans it; cache-anchor.ts keeps the previous one on the prune request);
+ * the worker hygiene's payload hook marks it and commits the choice when the provider answers.
  */
 function createContextProjectionExtension(getProjector: () => SessionOptions["contextProjection"], anchors: CacheAnchorState): Extension {
   const path = "<orche:task-context>";
   const context = (event: { messages: AgentMessage[] }) => {
     const projector = getProjector();
     const plan = planImageContext(projector?.project(event.messages) ?? event.messages, IMAGE_CONTEXT_LIMITS, projector?.imageRebases);
-    anchors.anchor = plan.anchor;
+    chooseCacheAnchor(anchors, plan.anchor);
     return { messages: plan.messages };
   };
   return {

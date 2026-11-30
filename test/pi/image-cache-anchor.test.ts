@@ -3,8 +3,8 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage as assistant, type Message, type Model, type ToolCall, type ToolResultMessage, type TranscriptContext } from "@earendil-works/pi-ai";
 import { stream as streamAnthropic } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { createAssignmentProjector } from "../../src/pi/context-projection.js";
-import { IMAGE_CONTEXT_LIMITS, compactionRebase, keptImageStart, planImageContext, type ImageContextLimits } from "../../src/pi/image-context.js";
-import { anthropicToolId, countCacheControl, createCacheAnchorState, isCacheControlLimitError, withCacheAnchor } from "../../src/pi/cache-anchor.js";
+import { IMAGE_CONTEXT_LIMITS, compactionRebase, endsUserTurn, keptImageStart, planImageContext, type ImageContextLimits } from "../../src/pi/image-context.js";
+import { anthropicToolId, chooseCacheAnchor, commitCacheAnchor, countCacheControl, createCacheAnchorState, isCacheControlLimitError, resetCacheAnchor, withCacheAnchor, type CacheAnchorState } from "../../src/pi/cache-anchor.js";
 
 const call = (id: string): ToolCall => ({ type: "toolCall", id, name: "observe", arguments: {} });
 const shot = (id: string, data = "AAAA", timestamp = 2, count = 1): ToolResultMessage => ({
@@ -67,9 +67,10 @@ describe("image cache anchor", () => {
         const target = plan.messages[anchor.index] as ToolResultMessage;
         expect(target.role).toBe("toolResult");
         expect(target.toolCallId).toBe(anchor.toolCallId);
-        // Nothing between the anchor and the oldest kept image's result is another tool result.
+        // The anchor ends a user turn (an assistant message follows), and no later result before the oldest kept image's does.
         const kept = plan.messages.findIndex(m => m.role === "toolResult" && m.content.some(b => b.type === "image"));
-        expect(plan.messages.slice(anchor.index + 1, kept).some(m => m.role === "toolResult")).toBe(false);
+        expect(endsUserTurn(plan.messages, anchor.index)).toBe(true);
+        expect(plan.messages.slice(anchor.index + 1, kept).some((_m, i) => endsUserTurn(plan.messages, anchor.index + 1 + i))).toBe(false);
       }
       if (previous) {
         const changed = firstDifference(previous.messages, plan.messages);
@@ -211,14 +212,232 @@ describe("anchor marker on Pi's real Anthropic request body (no network)", () =>
 
   it("finds normalized and repeated call IDs", () => {
     const blocks = (id: string) => ({ role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "x" }] });
-    const payload = { system: [{ type: "text", text: "s", cache_control: { type: "ephemeral" } }], messages: [blocks("call_1_fc_1"), blocks("call_1_fc_1"), { role: "user", content: [{ type: "text", text: "t", cache_control: { type: "ephemeral" } }] }] };
+    const reply = { role: "assistant", content: [{ type: "text", text: "ok" }] };
+    const payload = { system: [{ type: "text", text: "s", cache_control: { type: "ephemeral" } }], messages: [blocks("call_1_fc_1"), reply, blocks("call_1_fc_1"), reply, { role: "user", content: [{ type: "text", text: "t", cache_control: { type: "ephemeral" } }] }] };
     const anchored = withCacheAnchor(payload, { disabled: false, anchor: { index: 9, toolCallId: "call_1|fc_1", occurrence: 2 } });
-    expect(wireBlocks(anchored).map(b => !!b.cache_control)).toEqual([false, true, true]);
+    expect(wireBlocks(anchored).map(b => !!b.cache_control)).toEqual([false, false, true, false, true]);
   });
 
   it("recognizes the provider's marker-limit rejection", () => {
     expect(isCacheControlLimitError("400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"A maximum of 4 blocks with cache_control may be provided. Found 5.\"}}")).toBe(true);
     expect(isCacheControlLimitError("prompt is too long")).toBe(false);
     expect(isCacheControlLimitError(undefined)).toBe(false);
+  });
+});
+
+/** One assistant turn calling every ID at once: Pi serializes the results as one merged user message. */
+const calls = (ids: string[], timestamp = 2) => ({ ...assistant(ids.map(call), { stopReason: "toolUse" }), timestamp });
+type WireMessage = { role: string; content: WireBlock[] | string };
+const wireMessages = (payload: unknown) => (payload as { messages: WireMessage[] }).messages;
+/** Anchor markers: marked blocks before the last message (Pi marks only the last message's last block). */
+const anchorMarks = (payload: unknown) => wireMessages(payload).flatMap((message, m, all) =>
+  m === all.length - 1 || !Array.isArray(message.content) ? [] : message.content.flatMap((block, b) => block.cache_control ? [{ m, b, id: block.tool_use_id, last: b === message.content.length - 1, next: all[m + 1]?.role }] : []));
+/** Wire messages `0..end` without markers (markers move; the cached content must not). */
+const wirePrefix = (payload: unknown, end: number) => JSON.stringify(wireMessages(payload).slice(0, end + 1), (key, value) => key === "cache_control" ? undefined : value);
+
+describe("anchors sit on Anthropic message boundaries (merged tool results)", () => {
+  it("never anchors a result before the end of its run: first group, middle of a group, user separators, dropped assistants", () => {
+    const steer: AgentMessage = { role: "user", content: "steer", timestamp: 2 };
+    const failed = { ...assistant([{ type: "text", text: "overloaded" }], { stopReason: "error", errorMessage: "overloaded" }), timestamp: 2 } as AgentMessage;
+    const u: AgentMessage = { role: "user", content: "go", timestamp: 1 };
+    // The oldest kept image is in the very first group: its earlier result `a` is mid-message, so no anchor at all.
+    expect(planImageContext([u, calls(["a", "b"]), text("a"), shot("b")]).anchor).toBeUndefined();
+    expect(planImageContext([u, calls(["a", "b", "c"]), text("a"), shot("b"), text("c")]).anchor).toBeUndefined();
+    // An earlier, completed group ends a message: anchor its last result, not the kept group's earlier results.
+    expect(planImageContext([u, calls(["z"]), text("z"), calls(["a", "b"]), text("a"), shot("b")]).anchor).toEqual({ index: 2, toolCallId: "z", occurrence: 1 });
+    expect(planImageContext([u, calls(["y", "z"]), text("y"), text("z"), calls(["a", "b", "c"]), text("a"), shot("b"), text("c")]).anchor).toEqual({ index: 3, toolCallId: "z", occurrence: 1 });
+    // A user message after a group continues the user turn on the wire: that group is skipped.
+    expect(planImageContext([u, calls(["a"]), text("a"), steer, calls(["b"]), shot("b")]).anchor).toBeUndefined();
+    expect(planImageContext([u, calls(["z"]), text("z"), calls(["a"]), text("a"), steer, calls(["b"]), shot("b")]).anchor).toMatchObject({ index: 2, toolCallId: "z" });
+    // Errored assistants are dropped by Pi's serializer: the next real assistant still ends the turn.
+    expect(planImageContext([u, calls(["a"]), text("a"), failed, calls(["b"]), shot("b")]).anchor).toMatchObject({ index: 2, toolCallId: "a" });
+    expect(endsUserTurn([u, calls(["a"]), text("a"), failed], 2)).toBe(false);
+  });
+
+  it("on Pi's real serializer every planned anchor marks the last block of a user message that an assistant message follows", async () => {
+    const raw: AgentMessage[] = [{ role: "user", content: "parallel GUI work", timestamp: 1 }];
+    for (let n = 0; n < 40; n++) {
+      const ids = Array.from({ length: 1 + (n % 3) }, (_, i) => `toolu_${n}_${i}`);
+      raw.push(calls(ids), ...ids.map((id, i) => i === n % ids.length ? shot(id) : text(id)));
+    }
+    let anchored = 0, prunes = 0, previous: ReturnType<typeof planImageContext> | undefined;
+    for (let end = 2; end <= raw.length; end++) {
+      if (raw[end - 1]!.role !== "toolResult" || raw[end]?.role === "toolResult") continue; // a complete group per request
+      const plan = planImageContext(raw.slice(0, end));
+      if (previous) {
+        const changed = firstDifference(previous.messages, plan.messages);
+        if (changed < previous.messages.length) { prunes++; if (previous.anchor) expect(changed).toBeGreaterThan(previous.anchor.index + 1); }
+      }
+      previous = plan;
+      if (!plan.anchor) continue;
+      expect(endsUserTurn(plan.messages, plan.anchor.index)).toBe(true);
+      const payload = withCacheAnchor(await anthropicPayload(plan.messages, "long"), { ...createCacheAnchorState(), anchor: plan.anchor });
+      expect(countCacheControl(payload as Record<string, unknown>)).toBe(4);
+      const marks = anchorMarks(payload);
+      expect(marks).toEqual([expect.objectContaining({ id: plan.anchor.toolCallId, last: true, next: "assistant" })]);
+      anchored++;
+    }
+    expect(prunes).toBeGreaterThan(3);
+    expect(anchored).toBeGreaterThan(10);
+  });
+
+  it("marks the message's last block after error-result images, and refuses mid-message or mid-turn positions", async () => {
+    const failedShot: ToolResultMessage = { ...shot("a"), isError: true };
+    const payload = await anthropicPayload([{ role: "user", content: "go", timestamp: 1 }, calls(["a"]), failedShot, calls(["b"]), text("b")], "long");
+    const grouped = wireMessages(payload)[2]!.content as WireBlock[];
+    expect(grouped.map(b => b.type)).toEqual(["tool_result", "text", "image"]); // Pi moves error images after the results
+    const marked = withCacheAnchor(payload, { disabled: false, anchor: { index: 2, toolCallId: "a", occurrence: 1 } });
+    expect(anchorMarks(marked)).toEqual([{ m: 2, b: 2, id: undefined, last: true, next: "assistant" }]);
+    // Synthetic bodies: `a` is followed by another result in its message, or its message by another user message.
+    const marker = { type: "ephemeral" }, reply = { role: "assistant", content: [{ type: "text", text: "ok" }] };
+    const last = { role: "user", content: [{ type: "text", text: "t", cache_control: marker }] };
+    const result = (id: string) => ({ type: "tool_result", tool_use_id: id, content: "x" });
+    const state = { disabled: false, anchor: { index: 0, toolCallId: "a", occurrence: 1 } };
+    expect(withCacheAnchor({ messages: [{ role: "user", content: [result("a"), result("b")] }, reply, last] }, state)).toBeUndefined();
+    expect(withCacheAnchor({ messages: [{ role: "user", content: [result("a")] }, { role: "user", content: [{ type: "text", text: "steer" }] }, reply, last] }, state)).toBeUndefined();
+    expect(anchorMarks(withCacheAnchor({ messages: [{ role: "user", content: [result("b"), result("a")] }, reply, last] }, state))).toEqual([{ m: 0, b: 1, id: "a", last: true, next: "assistant" }]);
+  });
+});
+
+/** Screenshots with `gap` text-only tool turns after each: the anchor moves by (gap + 1) * keepImages turns per prune. */
+function spaced(images: number, gap: number): AgentMessage[] {
+  const messages: AgentMessage[] = [{ role: "user", content: "Long GUI assignment with reading in between", timestamp: 1 }];
+  let n = 0;
+  for (let image = 0; image < images; image++) for (let step = 0; step <= gap; step++, n++) messages.push(turn(`toolu_${n}`, false), step ? text(`toolu_${n}`) : shot(`toolu_${n}`));
+  return messages;
+}
+const requestsOf = (raw: readonly AgentMessage[]) => raw.flatMap((message, index) => message.role === "toolResult" ? [raw.slice(0, index + 1)] : []);
+
+/** One worker request through Pi's real serializer: plan, choose, mark; `answered` commits as the provider's reply does. */
+async function send(state: CacheAnchorState, messages: readonly AgentMessage[], options: { limits?: ImageContextLimits; answered?: boolean; apiKey?: string; cache?: "none" | "short" | "long" } = {}) {
+  const plan = planImageContext(messages, options.limits ?? IMAGE_CONTEXT_LIMITS);
+  chooseCacheAnchor(state, plan.anchor);
+  const raw = await anthropicPayload(plan.messages, options.cache ?? "long", options.apiKey);
+  const payload = (withCacheAnchor(raw, state) ?? raw) as Record<string, unknown>;
+  if (options.answered !== false) commitCacheAnchor(state);
+  return { plan, payload, marks: anchorMarks(payload) };
+}
+
+/** Requests up to (not including) the first one whose planned anchor moves after an earlier request carried a marker. */
+async function warmUntilHandoff(requests: readonly AgentMessage[][]) {
+  const state = createCacheAnchorState();
+  let previous: string | undefined, marks: ReturnType<typeof anchorMarks> = [];
+  for (let r = 0; r < requests.length; r++) {
+    const planned = planImageContext(requests[r]!).anchor;
+    if (state.sent?.marked && planned && planned.toolCallId !== previous) return { state, r, before: marks[0]!, planned };
+    ({ marks } = await send(state, requests[r]!));
+    previous = planned?.toolCallId;
+  }
+  throw new Error("no handoff in this history");
+}
+
+describe("prune-turn handoff: the prune request marks A_k, the next request A_{k+1}", () => {
+  it("keeps the cached prefix through A_k when A_{k+1} lies more than 20 wire messages later, one anchor marker per request", async () => {
+    const requests = requestsOf(spaced(20, 5));
+    const sent: Awaited<ReturnType<typeof send>>[] = [];
+    const state = createCacheAnchorState();
+    for (const messages of requests) sent.push(await send(state, messages));
+    let handoffs = 0, firstPrune = true;
+    sent.forEach((request, r) => {
+      expect(countCacheControl(request.payload)).toBeLessThanOrEqual(4);
+      expect(request.marks.length).toBeLessThanOrEqual(1);
+      for (const mark of request.marks) expect(mark).toMatchObject({ last: true, next: "assistant" });
+      const previous = sent[r - 1];
+      if (!previous || !request.plan.anchor || previous.plan.anchor?.toolCallId === request.plan.anchor.toolCallId) return;
+      // The planned anchor moved: this is a prune request.
+      expect(firstDifference(previous.plan.messages, request.plan.messages)).toBeLessThan(previous.plan.messages.length);
+      if (!previous.marks.length) {
+        // First prune: nothing was marked before (the first screenshot is in the first result), so A_{k+1} is marked directly.
+        expect(firstPrune).toBe(true);
+        expect(request.marks[0]!.id).toBe(request.plan.anchor.toolCallId);
+        firstPrune = false;
+        return;
+      }
+      const [before] = previous.marks, [now] = request.marks, [next] = sent[r + 1]!.marks;
+      // The prune request marks the same block as the request before (A_k), whose wire prefix it leaves unchanged...
+      expect(now).toEqual(before);
+      expect(wirePrefix(request.payload, now!.m)).toBe(wirePrefix(previous.payload, before!.m));
+      expect(now!.id).not.toBe(request.plan.anchor.toolCallId);
+      // ...and the next request marks A_{k+1}, beyond the ~20-message lookback of A_k.
+      expect(next!.id).toBe(request.plan.anchor.toolCallId);
+      expect(next!.m - now!.m).toBeGreaterThan(20);
+      handoffs++;
+    });
+    expect(firstPrune).toBe(false);
+    expect(handoffs).toBeGreaterThanOrEqual(2);
+  });
+
+  it("repeated prunes on consecutive requests keep A_k until a request does not prune", async () => {
+    const rolling = { maxImages: 3, maxBase64Bytes: 100_000, keepImages: 3, keepBase64Bytes: 100_000 };
+    const raw = spaced(8, 0);
+    raw.push(turn("toolu_text", false), text("toolu_text"));
+    const state = createCacheAnchorState();
+    const marked: (string | undefined)[] = [], planned: (string | undefined)[] = [];
+    for (const messages of requestsOf(raw)) {
+      const { marks, plan } = await send(state, messages, { limits: rolling });
+      marked.push(marks[0]?.id); planned.push(plan.anchor?.toolCallId);
+    }
+    // Every screenshot request from the 4th on prunes; the first prune marks its planned anchor, later ones keep it.
+    expect(planned).toEqual([undefined, undefined, undefined, "toolu_0", "toolu_1", "toolu_2", "toolu_3", "toolu_4", "toolu_4"]);
+    expect(marked).toEqual([undefined, undefined, undefined, "toolu_0", "toolu_0", "toolu_0", "toolu_0", "toolu_0", "toolu_4"]);
+  });
+
+  it("a prune request the provider did not answer is retried with A_k; steady requests mark the planned anchor", async () => {
+    const requests = requestsOf(spaced(16, 5));
+    const { state, r, before, planned } = await warmUntilHandoff(requests);
+    expect(state.sent?.marked?.anchor.toolCallId).toBe(before.id);
+    const failed = await send(state, requests[r]!, { answered: false });
+    expect(failed.marks[0]!.id).toBe(before.id);
+    const retried = await send(state, requests[r]!);
+    expect(retried.marks[0]!.id).toBe(before.id);
+    for (const messages of requests.slice(r + 1, r + 4)) expect((await send(state, messages)).marks[0]!.id).toBe(planned.toolCallId);
+  });
+
+  it("hands over to A_{k+1} at once when compaction, a projection rewrite or A_k's removal changes the prefix through A_k", async () => {
+    const requests = requestsOf(spaced(16, 5));
+    const prune = (messages: AgentMessage[]) => warmUntilHandoff(requests).then(async ({ state, r, before }) => {
+      const result = await send(state, messages.length ? messages : requests[r]!);
+      return { result, before };
+    });
+    const { r } = await warmUntilHandoff(requests);
+    const unchanged = await prune([]);
+    expect(unchanged.result.marks[0]!.id).toBe(unchanged.before.id); // control: A_k kept
+
+    // Assignment projection rewrote the start of the request (here: the first user message).
+    const rewritten = await prune([{ role: "user", content: "cleared earlier assignment", timestamp: 1 }, ...requests[r]!.slice(1)]);
+    expect(rewritten.result.marks[0]!.id).toBe(rewritten.result.plan.anchor!.toolCallId);
+    expect(rewritten.result.marks[0]!.id).not.toBe(rewritten.before.id);
+
+    // A_k is no longer in the outgoing messages.
+    const removed = await prune(requests[r]!.map(message => {
+      if (message.role === "toolResult" && message.toolCallId === unchanged.before.id) return { ...message, toolCallId: "renamed" };
+      if (message.role === "assistant") return { ...message, content: message.content.map(block => block.type === "toolCall" && block.id === unchanged.before.id ? { ...block, id: "renamed" } : block) };
+      return message;
+    }));
+    expect(removed.result.marks.map(mark => mark.id)).toEqual([removed.result.plan.anchor!.toolCallId]);
+
+    // Compaction: the summary starts the request, so A_k's prefix is gone even without the session's reset.
+    const summary = { role: "compactionSummary", summary: "earlier work", tokensBefore: 500_000, timestamp: 1 } as AgentMessage;
+    const compacted = await prune([summary, ...requests[r]!.slice(1 + 6 * 2 * 4)]);
+    expect(compacted.result.marks.map(mark => mark.id)).toEqual(compacted.result.plan.anchor ? [compacted.result.plan.anchor.toolCallId] : []);
+    expect(compacted.result.marks.map(mark => mark.id)).not.toContain(compacted.before.id);
+    // The session also resets on `session_compact`: nothing is left to hand over.
+    const { state } = await warmUntilHandoff(requests);
+    resetCacheAnchor(state);
+    expect(state).toEqual({ disabled: false });
+    chooseCacheAnchor(state, { index: 1, toolCallId: "x", occurrence: 1 });
+    expect(state.handoff).toBeUndefined();
+  });
+
+  it("a request that carried no anchor (caching off, full OAuth budget) leaves nothing to hand over", async () => {
+    const requests = requestsOf(spaced(16, 5));
+    for (const options of [{ cache: "none" as const }, { cache: "short" as const, apiKey: "sk-ant-oat01-test" }]) {
+      const { state, r } = await warmUntilHandoff(requests);
+      const unmarked = await send(state, requests[r - 1]!, options);
+      expect(unmarked.marks).toEqual([]);
+      expect(state.sent?.marked).toBeUndefined();
+      const next = await send(state, requests[r]!);
+      expect(next.marks.map(mark => mark.id)).toEqual([next.plan.anchor!.toolCallId]);
+    }
   });
 });

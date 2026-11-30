@@ -42,9 +42,10 @@ const anchorAt = (body: Body) => {
   return undefined;
 };
 
-async function setup(script: { status?: number; body: string }[]) {
+async function setup(script: { status?: number; body: string }[], imageEvery = 1) {
   const root = await mkdtemp(join(tmpdir(), "orche-cache-anchor-")); roots.push(root);
   const bodies: Body[] = [];
+  let calls = 0;
   const server = createServer(async (request, response) => {
     let text = ""; for await (const chunk of request) text += chunk;
     bodies.push(JSON.parse(text));
@@ -66,7 +67,7 @@ async function setup(script: { status?: number; body: string }[]) {
     cwd: root, modelRuntime: runtime, route: { role: "test", model: "anthropic/test-model" }, instructions: "Observe until done.", tools: ["observe"],
     retry: { enabled: false, maxRetries: 0, baseDelayMs: 1, maxAgentDelayMs: 1, provider: { maxRetries: 0, maxRetryDelayMs: 1 } },
     customTools: [{ name: "observe", label: "observe", description: "Screenshot", parameters: Type.Object({}),
-      execute: async () => ({ content: [{ type: "text", text: "screen" }, { type: "image", data: png, mimeType: "image/png" }], details: undefined }) }],
+      execute: async () => ({ content: [{ type: "text", text: "screen" }, ...(calls++ % imageEvery === 0 ? [{ type: "image" as const, data: png, mimeType: "image/png" }] : [])], details: undefined }) }],
   });
   sessions.push(session);
   return { session, bodies };
@@ -109,5 +110,34 @@ describe("image cache anchor on worker requests through Pi's Anthropic transport
     await session.prompt("Continue");
     expect(bodies).toHaveLength(failing + 3);
     for (const body of bodies.slice(failing + 1)) { expect(anchorAt(body)).toBeUndefined(); expect(markers(body)).toBeGreaterThan(0); }
+  });
+
+  it("marks A_k on the prune request and A_{k+1} after it when the anchor moves more than 20 wire messages", async () => {
+    // A screenshot every 4th call: the anchor moves by 16 turns (32 wire messages) per prune; prunes at the 9th and 13th image.
+    const turns = 4 * (IMAGE_CONTEXT_LIMITS.maxImages + 5) + 2;
+    const { session, bodies } = await setup(Array.from({ length: turns + 1 }, (_, n) => ({ body: reply(n, n === turns) })), 4);
+    await session.prompt("Observe the screen repeatedly");
+    expect(bodies).toHaveLength(turns + 1);
+    /** Anchor markers (blocks marked before the last message) with their wire position. */
+    const marks = (body: Body) => body.messages.flatMap((message, m) => m === body.messages.length - 1 || !Array.isArray(message.content) ? [] :
+      message.content.flatMap((block, b) => block.cache_control ? [{ m, b, id: block.tool_use_id, last: b === (message.content as Block[]).length - 1, next: body.messages[m + 1]?.role }] : []));
+    const prefix = (body: Body, end: number) => blocks({ messages: body.messages.slice(0, end + 1) }).join("\n");
+    let handoffs = 0;
+    bodies.forEach((body, n) => {
+      expect(markers(body)).toBeLessThanOrEqual(4);
+      expect(marks(body).length).toBeLessThanOrEqual(1);
+      for (const mark of marks(body)) expect(mark).toMatchObject({ last: true, next: "assistant" });
+      const [before] = n ? marks(bodies[n - 1]!) : [], [now] = marks(body);
+      if (!before || !now || JSON.stringify(body).split(OMITTED_TOOL_IMAGE).length === JSON.stringify(bodies[n - 1]).split(OMITTED_TOOL_IMAGE).length) return;
+      // A prune request after an anchored one: same A_k block, unchanged wire prefix through it; the next request marks A_{k+1}.
+      expect(now).toEqual(before);
+      expect(prefix(body, now.m)).toBe(prefix(bodies[n - 1]!, before.m));
+      const [next] = marks(bodies[n + 1]!);
+      expect(next!.m - now.m).toBeGreaterThan(20);
+      expect(next!.id).not.toBe(now.id);
+      for (const later of bodies.slice(n + 1, n + 4)) expect(marks(later)[0]).toEqual(next);
+      handoffs++;
+    });
+    expect(handoffs).toBe(1);
   });
 });

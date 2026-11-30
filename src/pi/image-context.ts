@@ -8,8 +8,10 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
  * prompt cache is reused; a rolling window (`keep* = max*`) changes an early part of the prefix with every new image.
  *
  * Two refinements keep a prune from rewriting the whole conversation (docs/request-size.md):
- * - {@link ImageCacheAnchor}: the result just before the oldest kept image is where the next prune first changes the request, so
- *   an explicit cache breakpoint there (cache-anchor.ts) lets the next prune read the cached prefix up to it.
+ * - {@link ImageCacheAnchor}: the end of the last user turn before the oldest kept image is where the next prune first changes
+ *   the request, so an explicit cache breakpoint there (cache-anchor.ts) lets the next prune read the cached prefix up to it.
+ *   Anthropic serializes consecutive tool results as one user message, and a breakpoint inside a message is never read back,
+ *   so the anchor is always the last tool result of a run that an assistant message follows (a message boundary).
  * - {@link ImageRebase}: when a compaction or an assignment clear already rewrites the request from some position on, kept images
  *   after that position are trimmed to the low-water marks at the same time, postponing the next (paid) prune.
  */
@@ -26,9 +28,10 @@ export interface ImageRebase { before: number; from: number }
 export interface ImageTrim { images: number; from: number }
 
 /**
- * The tool result after which the next prune first changes the request: the nearest result before the oldest kept image.
- * `toolCallId` is its (projected) call ID and `occurrence` its 1-based position among results with that ID, so the matching
- * provider block can be found even when call IDs repeat; `index` is its message position.
+ * The tool result after which the next prune first changes the request: the last result of the nearest tool-result run that
+ * ends before the oldest kept image's run, i.e. the last block of an Anthropic user message that an assistant message follows
+ * ({@link endsUserTurn}). `toolCallId` is its (projected) call ID and `occurrence` its 1-based position among results with that
+ * ID, so the matching provider block can be found even when call IDs repeat; `index` is its message position.
  */
 export interface ImageCacheAnchor { index: number; toolCallId: string; occurrence: number }
 
@@ -130,19 +133,49 @@ function firstAtOrAfter(positions: readonly { index: number }[], index: number):
   return found < 0 ? positions.length : found;
 }
 
-/** The nearest tool result before message `kept` (the oldest kept image's result), in the projected request. */
+/**
+ * True when message `index` is a tool result that ends a user turn on the wire. Pi's Anthropic serializer merges consecutive
+ * tool results into one user message (error-result images are appended after them) and drops errored or aborted assistant
+ * messages, while held-back system messages are separate wire messages; so the result ends its user message, and that
+ * message ends the turn, exactly when the next message that reaches the wire, skipping those, is an assistant message.
+ * A result followed by another result, a user/custom message or nothing is not a boundary.
+ */
+export function endsUserTurn(messages: readonly AgentMessage[], index: number): boolean {
+  if (messages[index]?.role !== "toolResult") return false;
+  for (let next = index + 1; next < messages.length; next++) {
+    const message = messages[next]!;
+    if (message.role === "system") continue;
+    if (message.role !== "assistant") return false;
+    if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The nearest tool result before message `kept` (the oldest kept image's result) that ends a user turn, in the projected
+ * request. Results earlier in `kept`'s own run, or in a run that a user message follows, are skipped: a marker there would
+ * sit inside an Anthropic message (or user turn) and is never read back.
+ */
 function anchorBefore(messages: readonly AgentMessage[], kept: number): { anchor?: ImageCacheAnchor } {
   for (let index = kept - 1; index >= 0; index--) {
     const message = messages[index]!;
-    if (message.role !== "toolResult") continue;
-    let occurrence = 0;
-    for (let i = 0; i <= index; i++) {
-      const other = messages[i]!;
-      if (other.role === "toolResult" && other.toolCallId === message.toolCallId) occurrence++;
-    }
-    return { anchor: { index, toolCallId: message.toolCallId, occurrence } };
+    if (message.role !== "toolResult" || !endsUserTurn(messages, index)) continue;
+    return { anchor: { index, toolCallId: message.toolCallId, occurrence: occurrenceOf(messages, index) } };
   }
   return {};
+}
+
+/** 1-based position of tool result `index` among the results with its call ID. */
+export function occurrenceOf(messages: readonly AgentMessage[], index: number): number {
+  const target = messages[index]!;
+  if (target.role !== "toolResult") return 0;
+  let occurrence = 0;
+  for (let i = 0; i <= index; i++) {
+    const other = messages[i]!;
+    if (other.role === "toolResult" && other.toolCallId === target.toolCallId) occurrence++;
+  }
+  return occurrence;
 }
 
 function omitImages<T extends readonly AgentMessage[]>(
