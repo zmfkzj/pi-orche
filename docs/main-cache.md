@@ -88,6 +88,31 @@ keepalive fallback only. `models.json` `modelOverrides[...].promptCache` overrid
 The tables come from `python3 scripts/cache-gaps.py gemini` (read-only over `~/.pi/agent/sessions`; `GAPS_LIST=1` lists every gap of
 30 minutes or more); re-run it before changing the value.
 
+### Cross-run boundary: zero reads that are not orche's (2026-12-01)
+
+Session `--home-arthur-analysis-kimchi--/2026-12-01T04-56-55-884Z_01a22ff6-…` (main `cliproxyapi/gemini-4-neon-xhigh`): run 1
+delegated an attached `orche_task` (J1, 12.8 min, read 18,966 when its result came back), answered, and the user's next prompt
+started run 2 4.1 minutes later. Its first request read **0 of 24,831** prompt tokens (input 26,655); the request after it read
+26,656. Nothing between them changed main's prefix:
+
+- the transcript has no system/tool-loadout patch, compaction, model or thinking change, and no image;
+- CLIProxyAPI's log (`oauth/logs/core-start-output.log`, local time) shows the request (`b15f3607`, 14:15:37) as
+  `session-affinity: LCP cache hit | session=lcp:v1:a... prefix=13 auth=antigravity-kzzang131@gmail.com.json`: the gateway's
+  Merkle prefix of the request matched all 13 messages of the previous request (`6f6598fe`, `prefix=11`), on the same and only
+  Antigravity credential, one attempt, no retry, fallback or reasoning-replay warning;
+- `test/extension/main-cross-run-prefix.test.ts` pins this boundary in a real Pi session: after an attached `orche_task` and
+  the answer, the next prompt's first request repeats the previous request's messages unchanged, also as serialized for a
+  Chat Completions gateway without mid-conversation system messages (where a changed `orche-delegation` section, added
+  request-locally by `context_with_system`, would be folded into the leading system message and change the whole prefix).
+
+The zero read is the upstream implicit cache's (Antigravity/Gemini, best effort, no documented lifetime). Across all local
+sessions, `gemini-4-neon-xhigh` read nothing on 6 of 895 tool continuations and 24 of 959 new-prompt requests within 5
+minutes; in direct main sessions 33 of 40 new-prompt requests within 10 minutes read the whole previous prompt, and the two
+unexplained zero reads (this one and `agent_workflow` 2026-11-30 10:40 UTC) both have the same gateway signature (LCP hit,
+same credential). The smaller notices Pi shows on the same session (`Cache miss` with about 2,050 tokens at requests 2 and 3)
+are Gemini's prefix granularity: 299 of 439 partial reads above Pi's 1,024-token noise floor fall 2,048 to 2,559 tokens short.
+Neither is controllable from orche; the warming/keepalive above is for gaps of tens of minutes and does not apply to 4 minutes.
+
 ## Miss cost: keep main small (`mainCompaction.maxTokens`)
 
 A miss re-writes main's whole prompt, so its cost grows with main's context. `mainCompaction.usageRatio` alone scales with the
