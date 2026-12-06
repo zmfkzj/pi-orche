@@ -1,0 +1,14 @@
+{
+  "out": "results/stage-eval/direct-lean-2026-12-07-smoke",
+  "phase": "smoke",
+  "tasks": ["stravalib__stravalib-709_interface"],
+  "arms": [{"name": "D", "kind": "direct", "runtime": "direct-lean-2026-12-07"}],
+  "repeats": 1,
+  "seed": "stage-eval-direct-lean-2026-12-07-smoke",
+  "concurrency": 1,
+  "scratch": "/var/tmp/pi-arthur/pi-orche/01a24aa2-ad11-7160-bc85-a3d5b2709f46/W4/eval/scratch",
+  "sweCache": "/var/tmp/pi-arthur/pi-orche/01a24aa2-ad11-7160-bc85-a3d5b2709f46/W2/abc/swe-cache",
+  "maxRuns": 2,
+  "budgetUsd": 10,
+  "piBin": "/home/arthur/.bun/bin/pi"
+}

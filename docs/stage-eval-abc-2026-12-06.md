@@ -188,3 +188,9 @@ python3 results/stage-eval/abc-2026-12-06/comparable-metrics.py results/stage-ev
 위 수치는 그대로 두었다. 같은 8과제 × 3회 조건에서 `microsoft/FreeHand`(commit `bc47bf8c`, 0.1.3)를 arm F로 측정한 결과는
 `docs/stage-eval-freehand-2026-12-06.md`와 `results/stage-eval/freehand-2026-12-06/`에 있다. 요약: 성공 F 11/24, 성공당 $0.80.
 run당 비용 비율은 A→F 0.81, B→F 0.74, C→F 0.34이고, A→F 성공률 차이는 −16.7pp [−33.3, 0.0]로 구별되지 않는다.
+
+## 추가: 새 direct(D) 측정 (2026-12-07, 별도 기록)
+
+위 수치는 그대로 두었다. lean direct·기본 bash timeout·main 오케스트레이터(orche `764cab86`)를 arm D로 같은 8과제 × 3회 조건에서
+측정한 결과는 `docs/stage-eval-direct-lean-2026-12-07.md`와 `results/stage-eval/direct-lean-2026-12-07/`에 있다. 요약: 성공 D 14/24,
+성공당 $0.729. B→D +16.7pp [0.0, 41.7], run당 비용 비율 B→D 0.86, wall 비율 0.22; A→D −4.2pp [−12.5, 0.0].

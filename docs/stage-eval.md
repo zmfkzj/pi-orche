@@ -263,3 +263,8 @@ plan 파일의 `scratch`/`sweCache`는 이 실험의 scratch 경로다. 다른 �
 위 §0–§8은 바꾸지 않았다. 최신 트리(HEAD `3c709542`, Pi 1.8.0)에서 A/B/C를 다시 잰 결과는 `docs/stage-eval-abc-2026-12-06.md`와
 `results/stage-eval/abc-2026-12-06/`에 있다. 요약: 성공 A 15/24, B 10/24, C 9/24. 성공당 비용은 A $0.72, B $1.19, C $2.88이고, run당 비용 비율은
 A→B 1.10, A→C 2.39다. 이 기록과의 차이에는 Pi, 제품 revision, provider 전송·cache write 회계, SWE 의존성의 변화가 함께 섞여 있다.
+
+## 2026-12-07 새 direct(D) 실측 (별도 기록)
+
+`docs/stage-eval-direct-lean-2026-12-07.md`: lean direct + 기본 bash timeout + main 오케스트레이터. D 14/24, 성공당 $0.729
+(A 15/24 $0.724, B 10/24 $1.19, C 9/24 $2.88, F 11/24 $0.80).
