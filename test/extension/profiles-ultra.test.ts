@@ -143,21 +143,30 @@ describe("merged single mode and profiles: config, commands and texts", () => {
     expect(parseOrcheCommand("mode single --profile=fast")).toEqual({ mode: "mode", value: "single", profile: "fast" });
     expect(parseOrcheCommand("mode direct")).toEqual({ mode: "mode", value: "direct" });
     expect(parseOrcheCommand("mode")).toEqual({ mode: "mode" });
-    for (const bad of ["ultra", "single --profile fast", "single --profile", "single --profile fast --profile slow x", "single --profile bad/name x", "direct --profile fast x", "strong --profile fast x", "mode single --profile", "mode single --profile a b", "mode direct --profile fast", "mode strong --profile fast", "mode turbo", "mode single --effort high", "workers --profile fast"]) expect(parseOrcheCommand(bad), bad).toBeUndefined();
+    for (const bad of ["ultra", "single --profile fast", "single --profile", "single --profile fast --profile slow x", "single --profile bad/name x", "strong --profile fast x", "mode single --profile", "mode single --profile a b", "mode direct --profile", "mode direct --profile fast --profile slow", "mode direct --effort turbo", "mode direct fast", "mode strong --profile fast", "mode turbo", "mode single --effort high", "workers --profile fast"]) expect(parseOrcheCommand(bad), bad).toBeUndefined();
     expect(effortUsage("single --profile")).toContain("orche single: --profile needs a profile name.");
     expect(effortUsage("single --profile fast --profile slow x")).toContain("orche single: --profile is given more than once");
     expect(effortUsage("single --profile bad/name x")).toContain('orche single: invalid --profile "bad/name"');
     expect(effortUsage("single --profile fast")).toContain("orche single: no prompt after --profile fast.");
-    expect(effortUsage("direct --profile fast x")).toBe("orche direct: --profile applies to orche_task workers and direct mode runs none; use it with /orche single|ultra|mdsd. Nothing was sent.");
+    // Direct (orchestrator = main): --profile and --effort choose main's own model and thinking; --summary-budget stays refused.
+    expect(parseOrcheCommand("direct --profile fast x")).toEqual({ mode: "direct", prompt: "x", profile: "fast" });
+    expect(parseOrcheCommand("direct --profile fast --effort low x")).toEqual({ mode: "direct", prompt: "x", profile: "fast", effort: "low" });
+    expect(parseOrcheCommand("direct x")).toEqual({ mode: "direct", prompt: "x" });
+    expect(effortUsage("direct --summary-budget compact x")).toContain("orche direct: --summary-budget applies to orche_task workers");
+    expect(parseOrcheCommand("mode direct --profile fast")).toEqual({ mode: "mode", value: "direct", profile: "fast" });
+    expect(parseOrcheCommand("mode direct --effort=high --profile fast")).toEqual({ mode: "mode", value: "direct", profile: "fast", effort: "high" });
+    expect(parseOrcheCommand("mode direct --effort xhigh")).toEqual({ mode: "mode", value: "direct", effort: "xhigh" });
+    expect(effortUsage("mode direct --profile")).toContain("orche mode direct: --profile needs a profile name.");
+    expect(effortUsage("mode direct --effort turbo")).toContain('orche mode direct: invalid --effort "turbo"');
+    expect(effortUsage("mode direct --profile a --profile b")).toContain("orche mode direct: --profile is given more than once");
     expect(effortUsage("strong --profile fast x")).toContain("orche strong: strong mode was merged into single and already selects the profile \"strong\"; for another profile use /orche single --profile fast <PROMPT>.");
     expect(effortUsage("mode single --profile")).toContain("orche mode single: --profile needs a profile name.");
-    expect(effortUsage("mode direct --profile fast")).toContain("orche mode direct: --profile applies to orche_task workers");
     expect(effortUsage("mode single --profile a b")).toContain("orche mode: --profile takes one profile name");
     expect(effortUsage("workers --profile fast")).toContain("orche: --profile belongs to a one-shot request");
     expect(oneShotUsage("strong")).toContain("strong mode was merged into single; it runs as /orche single --profile strong <PROMPT>");
     expect(oneShotUsage("ultra")).toContain("--profile <NAME> runs its workers on that model profile of orche.config.json, \"default\" when omitted");
-    expect(ORCHE_USAGE).toContain("/orche single|ultra|mdsd|direct [--effort LEVEL] [--summary-budget BUDGET] [--profile NAME] <PROMPT> | /orche mode [single|ultra|mdsd|direct [--profile NAME]]");
-    for (const mode of ["single", "ultra", "mdsd"] as const) expect(blockedTools(mode)).toEqual(["edit", "write", "ast_rewrite"]);
+    expect(ORCHE_USAGE).toContain("/orche single|ultra|mdsd|direct [--effort LEVEL] [--summary-budget BUDGET] [--profile NAME] <PROMPT> | /orche mode [single|ultra|mdsd [--profile NAME] | direct [--profile NAME] [--effort LEVEL]]");
+    for (const mode of ["single", "ultra", "mdsd"] as const) expect(blockedTools(mode)).toEqual(["edit", "write", "ast_rewrite", "orche_spawn", "context_prune"]);
     // Completions: --profile with default and the config's profiles; never for direct.
     const values = completeOrcheArguments("single --", [], ["default", "fast"])!.map(item => item.value);
     expect(values).toEqual(expect.arrayContaining(["single --profile default ", "single --profile fast "]));
@@ -678,7 +687,7 @@ describe("modes and profiles through the extension", () => {
     expect(entries().at(-1)).toEqual({ mode: "ultra", profile: "default" });
     expect(h.session.getActiveToolNames()).not.toContain("write");
     await h.session.prompt("/orche mode direct");
-    expect(notes().at(-1)).toBe("orche mode: direct (saved in this session)");
+    expect(notes().at(-1)).toMatch(/^orche mode: direct · profile default \(saved in this session\); main: /);
     expect(h.session.getActiveToolNames()).toContain("edit");
     expect(h.session.getActiveToolNames()).not.toContain("orche_task");
   });

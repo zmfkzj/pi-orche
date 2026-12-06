@@ -1037,6 +1037,8 @@ export class WorkerPool {
   private readonly providers = new Map<string, ProviderExtensionHost>();
   private readonly inheritedProviders = new InheritedProviders();
   private nextId = 1;
+  /** Sub-workers main's own orche_spawn started in direct mode (ids main.1, main.2, … for this pool). */
+  private mainSubWorkers = 0;
   /** Task ledgers by task id (single workflow with `single.ledger`, and ultra implement/answer tasks), including tasks whose worker is gone. */
   private readonly ledgers = new Map<string, TaskLedger>();
   private nextTaskId = 1;
@@ -1350,6 +1352,96 @@ export class WorkerPool {
       if (error instanceof TaskFailedError) return error.toolResult();
       throw error;
     }
+  }
+  /**
+   * orche_spawn of the MAIN session in direct mode (docs/direct-mode.md "Sub-workers"): in direct, main is the orchestrator
+   * (`orchestrator = main`), so its sub-workers run exactly as a single orchestrator's (the same runner, roles, write scopes,
+   * caps and capabilities): `single.spawn` decides whether main has the tool, `single.maxSubWorkers` caps a call, and the
+   * profile's `worker` tier (`profiles.<name>.worker`, else `models.worker`) picks their model, else main's current model and
+   * thinking (the orchestrator's). Specialists keep their routes, `images` its image tool. Main itself is unrestricted (no scope,
+   * not read-only). One context per main run (`signal`: the run's end and the session's), so the verification cap counts per run.
+   * A string: why orche_spawn is unavailable (single.spawn off).
+   */
+  async mainSpawnContext(args: {
+    cwd: string; model?: { provider: string; id: string; contextWindow?: number }; modelRegistry?: ModelRegistry; thinking?: ThinkingLevel;
+    projectTrusted: boolean; profile: string; signal: AbortSignal; currentSession?: TaskArgs["currentSession"];
+    onProgress?: (lines: string[]) => void; onSpawned?: (reason: SpawnReason, outcomes: readonly SubWorkerOutcome[], warnings: readonly string[]) => void;
+  }): Promise<SpawnContext | string> {
+    if (this.disposed) throw new Error("Worker pool is disposed");
+    const sessionModel = args.model ? `${args.model.provider}/${args.model.id}` : undefined;
+    const agentDir = this.options.agentDir ?? getAgentDir();
+    let config = await discoverOrcheConfig({ cwd: args.cwd, agentDir, projectTrusted: args.projectTrusted, session: { model: sessionModel, thinking: args.thinking } });
+    if (!config.single.spawn) return "orche_spawn is off (single.spawn: false in orche.config.json); do the work yourself.";
+    const profiled = applyProfile(config.routes, args.profile);
+    config = { ...config, routes: profiled.config };
+    const isolatedRuntime = await this.options.controller.modelRuntime(args.signal);
+    const runtime = args.modelRegistry ? this.inheritedProviders.sync(isolatedRuntime, args.modelRegistry) : isolatedRuntime;
+    const warnings: string[] = [];
+    if (config.routes.providerExtensions?.length) {
+      const key = JSON.stringify(config.routes.providerExtensions);
+      if (!this.providers.has(key)) {
+        const host = await loadProviderExtensions(runtime, config.routes.providerExtensions, { cwd: args.cwd, agentDir: this.options.agentDir, signal: args.signal, allowMissing: !!args.modelRegistry });
+        if (this.disposed) { host.dispose(); throw new Error("Worker pool is disposed"); }
+        this.providers.set(key, host);
+      }
+      warnings.push(...(this.providers.get(key)?.warnings ?? []));
+    }
+    const limits = resolveRunLimits(config.routes.limits);
+    const unbounded = this.completionWaitMode() === "unbounded";
+    // The orchestrator is main: its current model and thinking are the sub-workers' default (single's `orchestrator` source).
+    const mainModel = args.model ? runtime.getModel(args.model.provider, args.model.id) : undefined;
+    if (args.model && !mainModel) warnings.push(`main model ${sessionModel} is unresolvable in orche's runtime; sub-workers use the configured implementer route`);
+    const current: ModelRoute = mainModel
+      ? { role: "implementer", model: sessionModel!, thinking: args.thinking ?? "off", extendedContext: false }
+      : resolveRoute(config.routes, "implementer");
+    const workerTier = profiled.tiers.worker?.tier;
+    const workerKey = profiled.tiers.worker?.key ?? "models.worker";
+    const workerMain = inheritsMain(workerTier);
+    const workerTierModel = !workerTier || workerMain ? undefined : runtime.getModel(workerTier.model.slice(0, workerTier.model.indexOf("/")), workerTier.model.slice(workerTier.model.indexOf("/") + 1));
+    if (workerTier && !workerMain && !workerTierModel) warnings.push(`${workerKey} ${workerTier.model} is unresolvable in orche's runtime; sub-workers run on main's model`);
+    const workerExtended = workerTier?.extendedContext ?? config.routes.extendedContext;
+    const subSource: Exclude<SubWorkerModelSource, "route"> = workerTier && workerTierModel ? "config" : workerMain && mainModel ? "config:main" : "orchestrator";
+    const workerLevel = tierThinking(workerTier);
+    const subThinkingSource: Exclude<SubWorkerThinkingSource, "route"> = subSource === "orchestrator" ? "orchestrator" : workerLevel ? "config" : inheritsMainThinking(workerTier) ? "config:main" : "orchestrator";
+    const subThinking: ThinkingLevel | undefined = subThinkingSource === "config" ? workerLevel : subThinkingSource === "config:main" ? args.thinking ?? "off" : current.thinking;
+    const subRoute: ModelRoute = subSource === "config"
+      ? { role: "implementer", model: workerTier!.model, ...(subThinking ? { thinking: subThinking } : {}), ...(workerExtended !== undefined ? { extendedContext: workerExtended } : {}) }
+      : { ...current, ...(subThinking ? { thinking: subThinking } : {}) };
+    const thinkingPolicy = config.thinkingPolicy ?? DEFAULT_THINKING_POLICY;
+    const stepSubThinking = thinkingPolicy.mode === "phase" && thinkingPolicy.subWorkers && subThinkingSource === "orchestrator" ? stepRouteThinking(runtime, subRoute, thinkingPolicy.effortAliases) : undefined;
+    const standardSubRoute: ModelRoute = stepSubThinking && stepSubThinking !== subRoute.thinking ? { ...subRoute, thinking: stepSubThinking } : subRoute;
+    const subWindow = subSource !== "config" && mainModel ? args.model?.contextWindow ?? mainModel.contextWindow : undefined;
+    const resolved = resolveRecords({ agentDir, cwd: args.cwd, settings: config.records });
+    let audit: WorkspaceAudit | undefined;
+    try { audit = await WorkspaceAudit.open(args.cwd, undefined, { submodules: true }); } catch { audit = undefined; }
+    const warned = warnings.map(warning => warning.replace(/^Warning: /, ""));
+    return {
+      orchestrator: "main", cwd: args.cwd, maxSubWorkers: config.single.maxSubWorkers, signal: args.signal,
+      nextId: () => `main.${this.mainSubWorkers += 1}`,
+      runWorker: createSubWorkerRunner({
+        orchestrator: "main", cwd: args.cwd, runtime, claudeNative: config.claudeNative, ...(config.routes.workerExtensions?.length ? { extensionPaths: config.routes.workerExtensions } : {}),
+        route: standardSubRoute, routeSource: subSource, thinkingSource: standardSubRoute === subRoute ? subThinkingSource : "orchestrator:step", ...(subWindow ? { inheritedContextWindow: subWindow } : {}),
+        bashReview: config.bashReview,
+        ...(config.workerCompaction?.subWorkers ? { compaction: config.workerCompaction } : {}),
+        skills: this.options.skills?.() ?? [],
+        ...this.hostRetry(),
+        webFetch: planned => webFetchCapability(this.options.capability, { cwd: planned.workspace ?? args.cwd, workerId: planned.id, role: planned.role, readOnly: !WRITING_KINDS.has(planned.role) }),
+        codeGraph: planned => codeGraphCapability(this.options.capability, { cwd: planned.workspace ?? args.cwd, workerId: planned.id, role: planned.role, readOnly: !WRITING_KINDS.has(planned.role) }),
+        skillCache: planned => skillCacheCapability(this.options.capability, { cwd: planned.workspace ?? args.cwd, workerId: planned.id, role: planned.role, readOnly: !WRITING_KINDS.has(planned.role) }),
+        ...(standardSubRoute !== subRoute ? { verifyRoute: subRoute, verifyThinkingSource: subThinkingSource } : {}),
+        ...(thinkingPolicy.mode === "phase" ? { lengthLadder: thinkingPolicy.lengthRecovery } : {}),
+        specialistRoute: role => resolveSpecialistRoute(config.routes, role, (provider, id) => !!runtime.getModel(provider, id)),
+        imageTool: () => config.routes.images ? createGenerateImageTool({ cwd: args.cwd, runtime, images: config.routes.images }) : undefined,
+        // Main is no assignment: a verifier gets its request exactly as main wrote it (no Original request appended).
+        prompt: (planned, imagesAvailable) => subWorkerPrompt(planned, "main", config.routes.verifyCommands ?? [], imagesAvailable, false),
+        timeoutMs: limits.assignmentMs, requestCheckpoint: limits.assignmentRequests, ...(unbounded ? { unbounded: true } : {}),
+        deadline: { limits, ...(config.routes.images ? { toolTimeoutsMs: { generate_image: config.routes.images.timeoutMs ?? KNOWN_TOOL_TIMEOUTS_MS.generate_image! } } : {}) },
+        sessionFile: id => resolved.enabled ? workerSessionFile(resolved, { ...(args.currentSession?.id ? { parentSessionId: args.currentSession.id } : {}), workerId: id, spawnedAt: Date.now() }) : undefined,
+      }),
+      ...(audit ? { snapshot: () => audit.snapshot(), diff: async (from: string, to: string) => (await audit.compare(from, to)).changes } : {}),
+      ...(args.onProgress ? { onProgress: args.onProgress } : {}),
+      onSpawned: (reason, outcomes, spawnWarnings) => args.onSpawned?.(reason, outcomes, [...warned, ...spawnWarnings]),
+    } satisfies SpawnContext;
   }
   /**
    * The mode an assignment runs in when it is not the session's (docs/orchestrator.md 14.5): a one-shot `/orche <mode> <prompt>` turn

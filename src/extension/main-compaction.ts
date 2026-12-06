@@ -46,8 +46,16 @@ export interface MainCompactionSettings {
    * orche_task wait outliving the cache) re-writes all of them; a ceiling bounds that cost whatever the model.
    */
   maxTokens?: number;
+  /**
+   * Direct mode's strategy at the limit (docs/direct-mode.md "Context"): `model` (default) leaves it to the model, which prunes its
+   * own earlier tool results with context_prune (model-context.ts) and is told its usage from 80% of the limit on; `api` compacts
+   * through Pi's `ctx.compact()` as in the delegating modes, which always do.
+   */
+  direct: MainContextStrategy;
 }
-export const DEFAULT_MAIN_COMPACTION: Readonly<MainCompactionSettings> = { enabled: true, usageRatio: 0.8, midRun: true };
+export type MainContextStrategy = "model" | "api";
+export const MAIN_CONTEXT_STRATEGIES: readonly MainContextStrategy[] = ["model", "api"];
+export const DEFAULT_MAIN_COMPACTION: Readonly<MainCompactionSettings> = { enabled: true, usageRatio: 0.8, midRun: true, direct: "model" };
 /** Allowed `maxTokens` values (inclusive): below Pi's default `keepRecentTokens` (20000) plus a summary a ceiling would compact in a loop. */
 export const MAIN_MAX_TOKENS_RANGE = { min: 30_000, max: 10_000_000 } as const;
 /** Allowed `usageRatio` values (inclusive). */
@@ -59,7 +67,7 @@ export const PI_DEFAULT_RESERVE_TOKENS = 16384;
 
 /**
  * `mainCompaction` in orche.config.json: `false` (off), `true` (defaults), a ratio (`0.8`), or
- * `{ "enabled"?: boolean, "usageRatio"?: number, "midRun"?: boolean, "maxTokens"?: number }`.
+ * `{ "enabled"?: boolean, "usageRatio"?: number, "midRun"?: boolean, "maxTokens"?: number, "direct"?: "model" | "api" }`.
  */
 export function parseMainCompactionConfig(value: unknown): MainCompactionSettings {
   const ratio = (raw: unknown, key: string): number => {
@@ -73,10 +81,11 @@ export function parseMainCompactionConfig(value: unknown): MainCompactionSetting
   if (typeof value === "number") return { ...DEFAULT_MAIN_COMPACTION, usageRatio: ratio(value, "mainCompaction") };
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("config.mainCompaction: expected false, true, a ratio or an object");
   const settings = value as Record<string, unknown>;
-  const unknown = Object.keys(settings).filter(key => key !== "enabled" && key !== "usageRatio" && key !== "midRun" && key !== "maxTokens");
+  const unknown = Object.keys(settings).filter(key => key !== "enabled" && key !== "usageRatio" && key !== "midRun" && key !== "maxTokens" && key !== "direct");
   if (unknown.length) throw new Error(`config.mainCompaction: unknown field ${unknown.join(", ")}`);
   if (settings.enabled !== undefined && typeof settings.enabled !== "boolean") throw new Error("config.mainCompaction.enabled: expected boolean");
   if (settings.midRun !== undefined && typeof settings.midRun !== "boolean") throw new Error("config.mainCompaction.midRun: expected boolean");
+  if (settings.direct !== undefined && !(MAIN_CONTEXT_STRATEGIES as readonly unknown[]).includes(settings.direct)) throw new Error(`config.mainCompaction.direct: expected ${MAIN_CONTEXT_STRATEGIES.map(value => `"${value}"`).join(" or ")}`);
   const maxTokens = settings.maxTokens;
   if (maxTokens !== undefined && (typeof maxTokens !== "number" || !Number.isSafeInteger(maxTokens) || maxTokens < MAIN_MAX_TOKENS_RANGE.min || maxTokens > MAIN_MAX_TOKENS_RANGE.max)) {
     throw new Error(`config.mainCompaction.maxTokens: expected whole tokens from ${MAIN_MAX_TOKENS_RANGE.min} to ${MAIN_MAX_TOKENS_RANGE.max}`);
@@ -86,6 +95,7 @@ export function parseMainCompactionConfig(value: unknown): MainCompactionSetting
     usageRatio: settings.usageRatio === undefined ? DEFAULT_MAIN_COMPACTION.usageRatio : ratio(settings.usageRatio, "mainCompaction.usageRatio"),
     midRun: (settings.midRun as boolean | undefined) ?? DEFAULT_MAIN_COMPACTION.midRun,
     ...(maxTokens !== undefined ? { maxTokens: maxTokens as number } : {}),
+    direct: (settings.direct as MainContextStrategy | undefined) ?? DEFAULT_MAIN_COMPACTION.direct,
   };
 }
 
@@ -116,7 +126,7 @@ export function mainThreshold(contextWindow: number | undefined, settings: Pick<
 export interface UsageLike { tokens: number | null; contextWindow: number }
 export type MainCompactionCheck =
   | { compact: true; tokens: number; contextWindow: number; threshold: number; percent: number }
-  | { compact: false; reason: "disabled" | "pi_disabled" | "no_window" | "no_usage" | "below" | "native" | "ineffective" | "blocked" };
+  | { compact: false; reason: "disabled" | "pi_disabled" | "no_window" | "no_usage" | "below" | "native" | "ineffective" | "blocked" | "model" };
 
 /**
  * Whether main should compact now. `nativeReserve` (mid-run only): Pi's own threshold already compacts before the next request
@@ -129,8 +139,11 @@ export function checkMainCompaction(input: {
   nativeReserve?: number;
   ineffective?: boolean;
   blocked?: boolean;
+  /** The model manages main's context now (direct mode, `direct: "model"`; model-context.ts): never compact through the API. */
+  modelDriven?: boolean;
 }): MainCompactionCheck {
   if (!input.settings.enabled) return { compact: false, reason: "disabled" };
+  if (input.modelDriven) return { compact: false, reason: "model" };
   if (!input.piEnabled) return { compact: false, reason: "pi_disabled" };
   const threshold = mainThreshold(input.usage?.contextWindow, input.settings);
   if (threshold === undefined || !input.usage) return { compact: false, reason: "no_window" };
@@ -147,6 +160,8 @@ export interface MainCompactionHooks {
   settings(): MainCompactionSettings;
   /** Whether main's running response may be interrupted (orche: no one-shot request and no held-back input). */
   canInterrupt(): boolean;
+  /** Whether the model manages main's context right now (model-context.ts): this module then never calls `ctx.compact()`. */
+  modelDriven?(): boolean;
   /** Runs `fn` later (default: a timer of `delayMs`, 0 ms when omitted), after Pi's own handlers of the current event. */
   schedule?: (fn: () => void, delayMs?: number) => void;
 }
@@ -325,7 +340,7 @@ export class MainCompaction {
     } catch { return { compact: false, reason: "no_usage" }; }
     const piEnabled = (piSettings as { compaction?: { enabled?: unknown } } | undefined)?.compaction?.enabled !== false;
     const check = checkMainCompaction({
-      settings, piEnabled, usage, ineffective: this.ineffective, blocked: this.blocked,
+      settings, piEnabled, usage, ineffective: this.ineffective, blocked: this.blocked, modelDriven: this.hooks.modelDriven?.() ?? false,
       ...(midRun ? { nativeReserve: piReserveTokens(piSettings, ctx.model) } : {}),
     });
     // Usage at or below the threshold re-arms the ratio after an ineffective compaction.

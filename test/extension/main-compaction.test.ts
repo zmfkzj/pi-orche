@@ -52,7 +52,7 @@ describe("ratio threshold (model-independent: only the current window counts)", 
     expect(mainThreshold(1_048_576, { usageRatio: 0.5 })).toBe(524_288);
     expect(checkMainCompaction({ settings: { ...on, usageRatio: 0.5, maxTokens: 300_000 }, piEnabled: true, usage: big })).toMatchObject({ compact: true, threshold: 300_000 });
     expect(checkMainCompaction({ settings: { ...on, usageRatio: 0.5 }, piEnabled: true, usage: big })).toEqual({ compact: false, reason: "below" });
-    expect(parseMainCompactionConfig({ usageRatio: 0.5, maxTokens: 300_000 })).toEqual({ enabled: true, usageRatio: 0.5, midRun: true, maxTokens: 300_000 });
+    expect(parseMainCompactionConfig({ usageRatio: 0.5, maxTokens: 300_000 })).toEqual({ enabled: true, usageRatio: 0.5, midRun: true, maxTokens: 300_000, direct: "model" });
     expect(parseMainCompactionConfig({ usageRatio: 0.5 })).not.toHaveProperty("maxTokens");
     for (const bad of [0, 29_999, 1.5e5 + 0.5, "300k", 2e7]) expect(() => parseMainCompactionConfig({ maxTokens: bad })).toThrow(/mainCompaction\.maxTokens/);
   });
@@ -77,7 +77,11 @@ describe("mainCompaction config", () => {
     expect(parseMainCompactionConfig(0.8)).toEqual(on);
     expect(parseMainCompactionConfig(0.7)).toEqual({ ...on, usageRatio: 0.7 });
     expect(parseMainCompactionConfig({})).toEqual(on);
-    expect(parseMainCompactionConfig({ usageRatio: 0.9, midRun: false })).toEqual({ enabled: true, usageRatio: 0.9, midRun: false });
+    expect(parseMainCompactionConfig({ usageRatio: 0.9, midRun: false })).toEqual({ enabled: true, usageRatio: 0.9, midRun: false, direct: "model" });
+    expect(parseMainCompactionConfig({ direct: "api" })).toEqual({ ...on, direct: "api" });
+    expect(() => parseMainCompactionConfig({ direct: "summary" })).toThrow('config.mainCompaction.direct: expected "model" or "api"');
+    // The model manages direct's context: never a compaction through the API, whatever the usage.
+    expect(checkMainCompaction({ settings: on, piEnabled: true, usage: { tokens: 990_000, contextWindow: 1_000_000 }, modelDriven: true })).toEqual({ compact: false, reason: "model" });
   });
   it.each([
     ["a percentage", 80], ["1", 1], ["0", 0], ["below 0.1", 0.05], ["a string", "0.8"], ["null", null], ["an array", [0.8]],

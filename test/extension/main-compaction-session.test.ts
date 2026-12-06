@@ -64,8 +64,8 @@ async function switchTo(h: Harness, entry: MainModel) {
   await useModel(h, entry);
 }
 
-async function mainSession(options: { settings?: Record<string, unknown>; mode?: "tui" | "rpc" | "print"; beforeCalibration?: (h: Harness) => Promise<void>; orcheSteps?: FauxResponseStep[] } = {}) {
-  const h = await createHarness({ mainSteps: [], orcheSteps: options.orcheSteps ?? [], mode: options.mode ?? "tui", settings: options.settings ?? PI_SETTINGS, ...(options.orcheSteps ? { single: { spawn: false } } : {}) });
+async function mainSession(options: { settings?: Record<string, unknown>; mode?: "tui" | "rpc" | "print"; beforeCalibration?: (h: Harness) => Promise<void>; orcheSteps?: FauxResponseStep[]; mainCompaction?: unknown } = {}) {
+  const h = await createHarness({ mainSteps: [], orcheSteps: options.orcheSteps ?? [], mode: options.mode ?? "tui", settings: options.settings ?? PI_SETTINGS, ...(options.orcheSteps ? { single: { spawn: false } } : {}), ...(options.mainCompaction !== undefined ? { mainCompaction: options.mainCompaction } : {}) });
   opened.push(h);
   h.session.subscribe(event => { if (event.type === "compaction_end") compactionEnds.push({ reason: event.reason, aborted: event.aborted, ...(event.errorMessage ? { errorMessage: event.errorMessage } : {}) }); });
   await writeFile(join(h.cwd, "big.txt"), bigText);
@@ -127,7 +127,8 @@ describe("mainCompaction (main session, full extension)", () => {
   });
 
   it("a one-shot /orche request is never interrupted: it finishes in its own mode, then main compacts while idle", async () => {
-    const { h, windowFor } = await mainSession();
+    // direct: "api" keeps the compaction API for direct mode too (the default, "model", leaves direct's context to the model).
+    const { h, windowFor } = await mainSession({ mainCompaction: { direct: "api" } });
     const main = mainModel("main", windowFor(READ_TOKENS, 0.88), request => request === 1 ? tool("read", { path: "big.txt" }) : reply("one-shot done"));
     await switchTo(h, main);
     await h.session.prompt("/orche direct Read big.txt and summarize it.");

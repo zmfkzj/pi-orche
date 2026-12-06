@@ -54,7 +54,7 @@ describe("mainMode: tool sets", () => {
     expect(active.includes("orche_task")).toBe(mainMode === "single");
     if (mainMode === "single") expect(active).toEqual(expect.arrayContaining(INSPECTION));
     else {
-      expect([...active].sort()).toEqual(["bash", "edit", "grep", "read", "write"]);
+      expect([...active].sort()).toEqual(["bash", "edit", "grep", "orche_spawn", "read", "write"]);
       for (const name of LEAN_OFF) expect(active).not.toContain(name);
     }
   });
@@ -84,7 +84,7 @@ describe("mainMode: tool sets", () => {
     expect(h.session.getActiveToolNames()).toEqual(expect.arrayContaining([...INSPECTION, "orche_task"]));
     await h.session.prompt("/orche mode direct");
     await h.session.reload();
-    expect([...h.session.getActiveToolNames()].sort()).toEqual(["bash", "edit", "grep", "read", "write"]);
+    expect([...h.session.getActiveToolNames()].sort()).toEqual(["bash", "edit", "grep", "orche_spawn", "read", "write"]);
     expect(h.session.getToolDefinition("read")?.description).not.toContain("LINE#TAG");
     expect(h.orche.faux.state.callCount).toBe(0);
   });
@@ -366,16 +366,16 @@ describe("/orche mode", () => {
     expect(notes(h).at(-1)).toMatch(/^orche mode: single · profile default \(config .*orche\.config\.json\)$/);
 
     await h.session.prompt("/orche mode direct");
-    expect(notes(h).at(-1)).toBe("orche mode: direct (saved in this session)");
+    expect(notes(h).at(-1)).toMatch(/^orche mode: direct · profile default \(saved in this session\); main: /);
     expect(h.session.getActiveToolNames()).toEqual(expect.arrayContaining(DIRECT_EDITORS));
     expect(h.session.getActiveToolNames()).not.toContain("orche_task");
     await h.session.prompt("/orche mode");
-    expect(notes(h).at(-1)).toBe("orche mode: direct (set with /orche mode in this session)");
+    expect(notes(h).at(-1)).toBe("orche mode: direct · profile default (set with /orche mode in this session)");
     expect(h.session.sessionManager.getBranch().some(entry => entry.type === "custom" && entry.customType === "orche-mode")).toBe(true);
 
     for (const removed of ["auto", "multi"]) {
       await h.session.prompt(`/orche mode ${removed}`);
-      expect(notes(h).at(-1)).toContain("/orche mode [single|ultra|mdsd|direct [--profile NAME]]");
+      expect(notes(h).at(-1)).toContain("/orche mode [single|ultra|mdsd [--profile NAME] | direct [--profile NAME] [--effort LEVEL]]");
     }
     await h.session.prompt("/orche mode single");
     expect(notes(h).at(-1)).toBe("orche mode: single · profile default (saved in this session)");
@@ -390,7 +390,7 @@ describe("/orche mode", () => {
   it("rejects unknown modes with the usage text and changes nothing", async () => {
     const h = await harness({ mainSteps: [], orcheSteps: [], mainMode: "single" });
     await h.session.prompt("/orche mode turbo");
-    expect(notes(h)).toEqual([expect.stringContaining("/orche mode [single|ultra|mdsd|direct [--profile NAME]]")]);
+    expect(notes(h)).toEqual([expect.stringContaining("/orche mode [single|ultra|mdsd [--profile NAME] | direct [--profile NAME] [--effort LEVEL]]")]);
     for (const name of MUTATORS) expect(h.session.getActiveToolNames()).not.toContain(name);
   });
 });

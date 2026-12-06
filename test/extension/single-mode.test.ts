@@ -14,8 +14,11 @@ const PRE_CHANGE_RULES = {
 
 describe("single mode does the work", () => {
   it.each(["direct"] as const)("keeps %s rules byte-identical to the lean snapshot", mode => {
-    expect(delegationRules(mode)).toBe(PRE_CHANGE_RULES[mode]);
-    expect(delegationRules(mode).length).toBeLessThan(260);
+    expect(delegationRules(mode, { spawn: false })).toBe(PRE_CHANGE_RULES[mode]);
+    expect(delegationRules(mode, { spawn: false }).length).toBeLessThan(260);
+    // single.spawn on (default): one condensed split rule for main's own orche_spawn, nothing else.
+    expect(delegationRules(mode)).toBe(`${PRE_CHANGE_RULES[mode]} orche_spawn runs sub-workers in parallel: use it only for two or more independent, substantial parts that write disjoint files (or a fresh verifier the user asked for); otherwise do the work yourself, and check what they changed.`);
+    expect(delegationRules(mode).length).toBeLessThan(500);
   });
 
   it("requires requirements refinement and one end-to-end assignment without stopping for a mode switch", () => {

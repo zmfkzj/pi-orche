@@ -281,7 +281,7 @@ describe("model tiers: through the extension", () => {
     const text = formatModelTiers({ main: "p/m", thinking: "high", mode: "direct", tiers: { orchestrator: { model: "b/o" }, worker: { model: "c/w", extendedContext: true } }, atStart: {} });
     expect(text).toContain("- orchestrator (orche_task explore/answer/implement/verify): b/o (thinking: main's) — config models.orchestrator");
     expect(text).toContain("- worker (orche_spawn sub-workers, the fresh verifier included): c/w (thinking: the orchestrator's), extended context — config models.worker");
-    expect(text).toContain("Direct mode: main does the work itself; only models.main applies.");
+    expect(text).toContain("Direct mode: main is the orchestrator: it runs on the profile's orchestrator tier");
   });
 });
 

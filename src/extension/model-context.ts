@@ -1,0 +1,231 @@
+/**
+ * Model-driven context management of main in direct mode (docs/direct-mode.md "Context"), FreeHand-style in part: instead of a
+ * compaction summary (`ctx.compact()`, main-compaction.ts) when main's context passes its limit, the model itself decides what of its
+ * own context it no longer needs and prunes it, through Pi's native append-only `context_edit` entries.
+ *
+ * - The limit is main's compaction threshold (`mainCompaction` usageRatio / maxTokens of the current model's window, Pi's own
+ *   estimate `ctx.getContextUsage()`). From {@link NOTICE_SHARE} of it on, `context_prune` is activated and each request carries a
+ *   request-local note at its end (not persisted, so the cached prefix stays): usage, the limit, and the largest earlier tool
+ *   results with their entry ids. Above the limit the note asks to prune before anything else. Nothing is forced: the run is never
+ *   interrupted and no turn is started for it. Below the notice level nothing is added and the tool is not declared (lean).
+ * - `context_prune` takes entry ids and a short note of what to keep. It replaces only the CONTENT of earlier tool results (never
+ *   assistant messages or user input), so every tool call keeps its result and the conversation stays valid for the provider. The
+ *   edits are queued and appended at the end of the turn (`turn_end` boundary drafts, after Pi persisted the turn), so they apply
+ *   from the next request; the raw transcript, the UI and exports keep the original output (Pi's context_edit semantics), and a
+ *   reload or resume keeps the edits.
+ * - Pi's own compaction (settings `compaction`) and overflow recovery are untouched; orche's ratio compaction is off in direct with
+ *   this strategy (`mainCompaction.direct: "model"`, the default; `"api"` keeps compacting through Pi).
+ */
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { CONTEXT_TOOL } from "./mode.js";
+
+/** `customType` of the request-local note (never persisted). */
+export const MODEL_CONTEXT_NOTE_TYPE = "orche-context";
+/** Share of the limit from which the note and the tool appear (0.8: at 80% of the limit). */
+export const NOTICE_SHARE = 0.8;
+/** Earlier tool results listed in the note (largest first). */
+export const LISTED_ENTRIES = 12;
+/** Tool results shorter than this are not listed (pruning them saves little). */
+export const MIN_LISTED_CHARS = 1_500;
+/** Edits one call may queue. */
+export const MAX_EDITS = 50;
+/** Longest note the model may keep per pruned result. */
+export const MAX_KEEP_CHARS = 2_000;
+/** Start of every replacement: marks a result as pruned (not listed again, not prunable again). */
+export const PRUNED_MARK = "[pruned by you with context_prune";
+/** Rough characters per token for the saved-size estimate. */
+const CHARS_PER_TOKEN = 4;
+
+export const contextPruneParameters = Type.Object({
+  prune: Type.Array(Type.Object({
+    id: Type.String({ minLength: 1, description: "Entry id of an earlier tool result, as listed in the [orche context] note." }),
+    keep: Type.Optional(Type.String({ maxLength: MAX_KEEP_CHARS, description: "What of it you still need (facts, paths, line numbers, decisions), kept in its place; omit to drop it entirely." })),
+  }, { additionalProperties: false }), { minItems: 1, maxItems: MAX_EDITS }),
+}, { additionalProperties: false });
+
+export interface PrunableEntry {
+  /** Session entry id of the tool result. */
+  id: string;
+  toolName: string;
+  /** The call that produced it, shortened (`bash npm test`, `read src/x.ts`). */
+  label: string;
+  /** Characters of its text content (images count {@link IMAGE_CHARS} each). */
+  chars: number;
+}
+/** What an image in a tool result counts as for the size estimate. */
+const IMAGE_CHARS = 6_000;
+
+interface MessageLike { role?: string; content?: unknown; toolCallId?: string; toolName?: string }
+interface EntryLike { id: string; type: string; message?: MessageLike }
+interface ProjectionLike { entries: { sourceEntry: EntryLike; messages: MessageLike[] }[] }
+
+const contentChars = (content: unknown): number => {
+  if (typeof content === "string") return content.length;
+  if (!Array.isArray(content)) return 0;
+  let chars = 0;
+  for (const block of content as { type?: string; text?: string }[]) chars += block.type === "image" ? IMAGE_CHARS : typeof block.text === "string" ? block.text.length : 0;
+  return chars;
+};
+const contentText = (content: unknown): string => typeof content === "string" ? content
+  : Array.isArray(content) ? (content as { type?: string; text?: string }[]).map(block => block.type === "text" ? block.text ?? "" : "").join("") : "";
+const oneLine = (text: string, max: number) => {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length <= max ? line : `${line.slice(0, max - 1)}…`;
+};
+
+/** `bash npm test` / `read src/x.ts`: the tool and its main argument. */
+function callLabel(toolName: string, args: unknown): string {
+  const input = args && typeof args === "object" ? args as Record<string, unknown> : {};
+  const main = ["command", "path", "pattern", "query", "url"].map(key => input[key]).find(value => typeof value === "string") as string | undefined;
+  return oneLine(main ? `${toolName} ${main}` : toolName, 80);
+}
+
+/**
+ * The tool results of the current projection that the model may prune: model-visible, not pruned yet, not among `protect`
+ * (ids queued this turn). Their call labels come from the assistant tool calls in the same projection.
+ */
+export function prunableEntries(projection: ProjectionLike, protect: ReadonlySet<string> = new Set()): PrunableEntry[] {
+  const calls = new Map<string, { name: string; args: unknown }>();
+  for (const projected of projection.entries) for (const message of projected.messages) {
+    if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+    for (const block of message.content as { type?: string; id?: string; name?: string; arguments?: unknown }[]) {
+      if (block.type === "toolCall" && block.id) calls.set(block.id, { name: block.name ?? "tool", args: block.arguments });
+    }
+  }
+  const entries: PrunableEntry[] = [];
+  for (const projected of projection.entries) {
+    const entry = projected.sourceEntry;
+    if (entry.type !== "message" || protect.has(entry.id)) continue;
+    const message = projected.messages[0];
+    if (!message || message.role !== "toolResult") continue;
+    if (contentText(message.content).startsWith(PRUNED_MARK)) continue;
+    const call = message.toolCallId ? calls.get(message.toolCallId) : undefined;
+    const toolName = message.toolName ?? call?.name ?? "tool";
+    entries.push({ id: entry.id, toolName, label: callLabel(toolName, call?.args), chars: contentChars(message.content) });
+  }
+  return entries;
+}
+
+export interface UsageView { tokens: number; contextWindow: number; limit: number }
+const k = (tokens: number) => `${Math.round(tokens / 100) / 10}k`;
+
+/** The request-local note: usage, the limit and the largest prunable results. Undefined below the notice level. */
+export function contextNote(usage: UsageView, entries: readonly PrunableEntry[]): string | undefined {
+  if (usage.tokens < usage.limit * NOTICE_SHARE) return undefined;
+  const over = usage.tokens > usage.limit;
+  const listed = [...entries].filter(entry => entry.chars >= MIN_LISTED_CHARS).sort((a, b) => b.chars - a.chars).slice(0, LISTED_ENTRIES);
+  const percent = Math.round(usage.tokens / usage.contextWindow * 100);
+  return [
+    `[orche context] Your context is ${k(usage.tokens)} tokens (${percent}% of ${k(usage.contextWindow)}); your limit is ${k(usage.limit)}. ${over
+      ? "You are over it: before your next step, prune what you no longer need with context_prune."
+      : "You manage your own context: when earlier tool output is no longer needed, prune it with context_prune."} Nothing is summarized for you.`,
+    "context_prune replaces an earlier tool result with what you still need of it (`keep`), from your next request on; your own messages and the user's stay. Keep what the current task still needs: requirements, decisions, exact errors, paths and line numbers.",
+    ...listed.length ? ["Largest earlier tool results (id · call · size):", ...listed.map(entry => `- ${entry.id} · ${entry.label} · ${k(Math.ceil(entry.chars / CHARS_PER_TOKEN))} tokens`)] : ["No large earlier tool result is left to prune."],
+  ].join("\n");
+}
+
+/** The replacement content of one pruned result. */
+export function prunedContent(entry: PrunableEntry, keep: string | undefined): { type: "text"; text: string }[] {
+  const kept = keep?.trim();
+  return [{ type: "text", text: `${PRUNED_MARK}: ${entry.label}, ${k(Math.ceil(entry.chars / CHARS_PER_TOKEN))} tokens${kept ? `; kept: ${kept}` : "; nothing kept"}]` }];
+}
+
+export interface ContextEditDraft { type: "context_edit"; targetId: string; replacement: { content: { type: "text"; text: string }[] } }
+
+type Api = Pick<ExtensionAPI, "on" | "getActiveTools" | "setActiveTools" | "getAllTools">;
+export interface ModelContextHooks {
+  /** Whether main manages its context through the model right now (direct mode and `mainCompaction.direct: "model"`). */
+  enabled(): boolean;
+  /** Main's limit in tokens for a window (main-compaction.ts mainThreshold), undefined without a usable window. */
+  limit(contextWindow: number): number | undefined;
+}
+
+/**
+ * The tool, its queue and the hooks: `turn_end` appends the queued edits, `context` adds the note, and the tool is activated once
+ * the note first applies (it stays declared afterwards, so later requests keep their cached prefix).
+ */
+export class ModelContext {
+  private readonly pending = new Map<string, ContextEditDraft>();
+  /** Edits appended so far in this runtime (status, tests). */
+  appended = 0;
+  constructor(private readonly hooks: ModelContextHooks) {}
+
+  /** Usage against the limit, or undefined (no usage, no window, or not enabled). */
+  usage(ctx: Pick<ExtensionContext, "getContextUsage">): UsageView | undefined {
+    if (!this.hooks.enabled()) return undefined;
+    let usage: { tokens: number | null; contextWindow: number } | undefined;
+    try { usage = ctx.getContextUsage(); } catch { return undefined; }
+    if (!usage || usage.tokens === null || !Number.isFinite(usage.tokens)) return undefined;
+    const limit = this.hooks.limit(usage.contextWindow);
+    return limit === undefined ? undefined : { tokens: usage.tokens, contextWindow: usage.contextWindow, limit };
+  }
+
+  tool(): ToolDefinition {
+    return {
+      name: CONTEXT_TOOL,
+      label: "context prune",
+      description: "Prune earlier tool results you no longer need from your context (by entry id from the [orche context] note): each is replaced by what you keep of it, from your next request on. The transcript keeps the original.",
+      parameters: contextPruneParameters,
+      // Declared only from the notice level on (activate below); never part of a lean request before.
+      defaultActive: false,
+      executionMode: "sequential",
+      execute: async (_id, params, _signal, _onUpdate, ctx) => {
+        const requested = (params as { prune: { id: string; keep?: string }[] }).prune;
+        if (!this.hooks.enabled()) return { content: [{ type: "text", text: "context_prune is not available now: main's context is compacted for it (orche mode or mainCompaction.direct)." }], details: undefined, isError: true };
+        const prunable = new Map(prunableEntries(ctx.sessionManager.buildSessionProjection() as unknown as ProjectionLike, new Set(this.pending.keys())).map(entry => [entry.id, entry]));
+        const done: string[] = [];
+        const refused: string[] = [];
+        let saved = 0;
+        for (const item of requested.slice(0, MAX_EDITS)) {
+          const entry = prunable.get(item.id.trim());
+          if (!entry) { refused.push(item.id); continue; }
+          prunable.delete(entry.id);
+          const content = prunedContent(entry, item.keep);
+          this.pending.set(entry.id, { type: "context_edit", targetId: entry.id, replacement: { content } });
+          saved += Math.max(0, entry.chars - content[0]!.text.length);
+          done.push(entry.id);
+        }
+        const text = [
+          done.length ? `Pruned ${done.length} result${done.length === 1 ? "" : "s"} (about ${k(Math.ceil(saved / CHARS_PER_TOKEN))} tokens), from your next request on: ${done.join(", ")}.` : "Nothing pruned.",
+          ...refused.length ? [`Not prunable (unknown, not an earlier tool result, or already pruned): ${refused.join(", ")}.`] : [],
+        ].join(" ");
+        return { content: [{ type: "text", text }], details: { pruned: done, refused, savedChars: saved }, ...(done.length ? {} : { isError: true }) };
+      },
+    } as ToolDefinition;
+  }
+
+  /** Declares the tool once the note applies (also when the session starts above the notice level). */
+  activate(pi: Api, ctx: Pick<ExtensionContext, "getContextUsage">): void {
+    const usage = this.usage(ctx);
+    if (!usage || usage.tokens < usage.limit * NOTICE_SHARE) return;
+    const active = pi.getActiveTools();
+    if (active.includes(CONTEXT_TOOL) || !pi.getAllTools().some(tool => tool.name === CONTEXT_TOOL)) return;
+    pi.setActiveTools([...active, CONTEXT_TOOL]);
+  }
+
+  /** The request-local note for this request, if any (index.ts `context` hook appends it after the messages). */
+  note(pi: Pick<ExtensionAPI, "getActiveTools">, ctx: Pick<ExtensionContext, "getContextUsage" | "sessionManager">): string | undefined {
+    const usage = this.usage(ctx);
+    if (!usage || !pi.getActiveTools().includes(CONTEXT_TOOL)) return undefined;
+    let entries: PrunableEntry[] = [];
+    try { entries = prunableEntries(ctx.sessionManager.buildSessionProjection() as unknown as ProjectionLike, new Set(this.pending.keys())); } catch { entries = []; }
+    return contextNote(usage, entries);
+  }
+
+  register(pi: Api): void {
+    // index.ts activates the tool at the end of its own session_start, once the mode and settings are known.
+    pi.on("session_start", () => { this.pending.clear(); });
+    pi.on("session_shutdown", () => { this.pending.clear(); });
+    // After Pi persisted the turn: the queued edits as boundary drafts behind the other handlers' proposals; then the tool for the
+    // next request once the usage reached the notice level.
+    pi.on("turn_end", (event, ctx) => {
+      const drafts = [...this.pending.values()];
+      this.pending.clear();
+      this.activate(pi, ctx);
+      if (!drafts.length) return undefined;
+      this.appended += drafts.length;
+      return { entries: [...event.entries, ...drafts] };
+    });
+  }
+}

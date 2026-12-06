@@ -9,9 +9,11 @@ import { OrcheController, type OrcheControllerOptions } from "./controller.js";
 import { DEFAULT_PROFILE, inheritsMain, inheritsMainThinking, isDelegatingMode, isProfileName, LEGACY_STRONG_MODE, MAIN_MODES, profileNames, profileTiers, tierThinking, UnknownProfileError, type MainMode, type ModelProfile, type ModelTiers, type TierSettings } from "../orchestration/routing.js";
 import { delegationRules, guardBusyToolCall, guardToolCall, isMainMode, MainModeState, type MainModeLookup } from "./mode.js";
 import { contextWarning, DEFAULT_CONTEXT_WARNING, type ContextWarningSettings, type ContextWarningState } from "./context-warning.js";
-import { DEFAULT_MAIN_COMPACTION, MainCompaction, type MainCompactionSettings } from "./main-compaction.js";
+import { DEFAULT_MAIN_COMPACTION, MainCompaction, mainThreshold, type MainCompactionSettings } from "./main-compaction.js";
+import { MODEL_CONTEXT_NOTE_TYPE, ModelContext } from "./model-context.js";
 import { defaultMainCache, keepalivePlan, warmingOverride, type MainCacheSettings } from "./main-cache.js";
 import { CONFIG_FILE, DEFAULT_SINGLE, loadOrcheConfigFile } from "./config.js";
+import { compactSpawnParametersFor, createSpawnTool, type SpawnContext } from "../orchestrator/spawn.js";
 import { DEFAULT_BASH_REVIEW, guardBashReview, registryAccess, type BashReviewSettings } from "./bash-review.js";
 import { applyDefaultBashTimeout, DEFAULT_BASH_TIMEOUT, DEFAULT_DIRECT, defaultTimeoutNote, isBashTimeout, type BashTimeoutSettings, type DirectReadEdit, type DirectSettings } from "./direct.js";
 import { IMAGE_CONTEXT_LIMITS, projectImageContext } from "../pi/image-context.js";
@@ -25,7 +27,7 @@ import { formatRecordList, listRecords } from "./records.js";
 import { createOrcheRenderers, orcheTaskRenderers, renderJobResultMessage } from "./render.js";
 import { partialUpdate } from "./progress.js";
 import { formatSplitSummary, readSplitLog, summarizeSplits } from "../orchestrator/split-log.js";
-import { applyMainModel, formatModelTiers, inheritedThinking, type ModelTiersView } from "./main-model.js";
+import { applyDirectTier, applyMainModel, cliChoice, formatModelTiers, freshStartSkip, inheritedThinking, type ModelTiersView } from "./main-model.js";
 import { LONG_RESPONSE_GUIDANCE_TYPE, LongResponseWatch, type LongResponseOptions } from "./long-response.js";
 import { defaultRunLimits, extensionBudgetMs, extensionLengthMs } from "../orchestration/limits.js";
 import { COMPLETION_WAIT_FLAG, COMPLETION_WAIT_UNBOUNDED, parseCompletionWait } from "../orchestration/completion-wait.js";
@@ -51,7 +53,7 @@ const NATIVE_READ_EDIT = ["read", "edit"] as const;
  * extension-only keys (`concurrentSessions`, `records`) that the plain route parser behind `discoverMainMode` (mode.ts) rejects as unknown, which
  * made a config with `records` look invalid at session start and drop its `mainMode`.
  */
-async function discoverConfiguredMainMode(options: { cwd: string; agentDir: string; projectTrusted: boolean }): Promise<MainModeLookup & { contextWarning?: ContextWarningSettings; mainCompaction?: MainCompactionSettings; mainCache?: MainCacheSettings; spawn?: boolean; advisor?: boolean; bashReview?: BashReviewSettings; direct?: DirectSettings; bashTimeout?: BashTimeoutSettings; warnings?: string[]; models?: ModelTiers; profiles?: Record<string, ModelProfile> }> {
+async function discoverConfiguredMainMode(options: { cwd: string; agentDir: string; projectTrusted: boolean }): Promise<MainModeLookup & { contextWarning?: ContextWarningSettings; mainCompaction?: MainCompactionSettings; mainCache?: MainCacheSettings; spawn?: boolean; maxSubWorkers?: number; advisor?: boolean; bashReview?: BashReviewSettings; direct?: DirectSettings; bashTimeout?: BashTimeoutSettings; warnings?: string[]; models?: ModelTiers; profiles?: Record<string, ModelProfile> }> {
   const candidates = [...(options.projectTrusted ? [join(options.cwd, ".pi", CONFIG_FILE)] : []), join(options.agentDir, CONFIG_FILE)];
   for (const path of candidates) {
     try { await access(path); } catch { continue; }
@@ -66,7 +68,7 @@ async function discoverConfiguredMainMode(options: { cwd: string; agentDir: stri
       };
       const models = routes.models ? Object.fromEntries(Object.entries(routes.models).map(([tier, route]) => [tier, filled(route)])) as ModelTiers : undefined;
       const profiles = routes.profiles ? Object.assign(Object.create(null), Object.fromEntries(Object.entries(routes.profiles).map(([name, profile]) => [name, Object.fromEntries(Object.entries(profile).map(([key, value]) => [key, key === "routes" || key === "legacy" ? value : filled(value as TierSettings | null)]))]))) as Record<string, ModelProfile> : undefined;
-      return { ...(routes.mainMode ? { mode: routes.mainMode } : {}), ...(routes.legacyMainMode ? { legacyMode: routes.legacyMainMode } : {}), path, contextWarning, mainCompaction, mainCache, spawn: single.spawn, advisor: single.advisor, bashReview, direct, bashTimeout, ...(warnings.length ? { warnings } : {}), ...(models ? { models } : {}), ...(profiles ? { profiles } : {}) };
+      return { ...(routes.mainMode ? { mode: routes.mainMode } : {}), ...(routes.legacyMainMode ? { legacyMode: routes.legacyMainMode } : {}), path, contextWarning, mainCompaction, mainCache, spawn: single.spawn, maxSubWorkers: single.maxSubWorkers, advisor: single.advisor, bashReview, direct, bashTimeout, ...(warnings.length ? { warnings } : {}), ...(models ? { models } : {}), ...(profiles ? { profiles } : {}) };
     } catch (error) {
       return { path, error: error instanceof Error ? error.message : String(error) };
     }
@@ -136,7 +138,7 @@ export const MESSAGE_CONFIRM_MAX = 2000;
 /** A message to main about an approved queued task that could not start after its job's result said it would. */
 export const QUEUE_MESSAGE_TYPE = "orche-task-queue";
 
-export const ORCHE_USAGE = "Usage: /orche single|ultra|mdsd|direct [--effort LEVEL] [--summary-budget BUDGET] [--profile NAME] <PROMPT> | /orche mode [single|ultra|mdsd|direct [--profile NAME]] | /orche workers | /orche stop <id>|all | /orche records | /orche splits [DAYS] | /orche models | /orche cancel | /orche detach | /orche doctor | /orche install-deps (--profile: a model profile of orche.config.json \"profiles\"; omitted: default, the top-level models)";
+export const ORCHE_USAGE = "Usage: /orche single|ultra|mdsd|direct [--effort LEVEL] [--summary-budget BUDGET] [--profile NAME] <PROMPT> | /orche mode [single|ultra|mdsd [--profile NAME] | direct [--profile NAME] [--effort LEVEL]] | /orche workers | /orche stop <id>|all | /orche records | /orche splits [DAYS] | /orche models | /orche cancel | /orche detach | /orche doctor | /orche install-deps (--profile: a model profile of orche.config.json \"profiles\"; omitted: default, the top-level models)";
 export type OrcheCommand =
   /** `profile`: the request's model profile (`default` when --profile is omitted; none in direct). `legacyStrong`: typed as `/orche strong`. */
   | { mode: MainMode; prompt: string; effort?: ThinkingLevel; summaryBudget?: SummaryBudgetProfile; profile?: string; legacyStrong?: boolean }
@@ -148,14 +150,14 @@ export type OrcheCommand =
   | { mode: "models" }
   | { mode: "stop"; worker: string }
   /** `profile`: with a mode, the session's profile (`default` when --profile is omitted; none for direct). */
-  | { mode: "mode"; value?: MainMode; profile?: string; legacyStrong?: boolean }
+  | { mode: "mode"; value?: MainMode; profile?: string; effort?: ThinkingLevel; legacyStrong?: boolean }
   | { mode: "doctor" }
   | { mode: "install-deps" };
 /**
  * The one-shot request whose run is going on (`oneShot` in the extension): its mode and profile, the jobs it started, whether main
  * answers yet, its `--effort` and, in direct mode, main's thinking before and after the effort was applied (restored when the request ends).
  */
-interface OneShotRequest { mode: MainMode; profile: string; jobs: Set<string>; answering: boolean; effort?: ThinkingLevel; summaryBudget?: SummaryBudgetProfile; mainThinking?: { before: ThinkingLevel; applied: ThinkingLevel } }
+interface OneShotRequest { mode: MainMode; profile: string; jobs: Set<string>; answering: boolean; effort?: ThinkingLevel; summaryBudget?: SummaryBudgetProfile; mainThinking?: { before: ThinkingLevel; applied: ThinkingLevel }; mainModel?: { before?: NonNullable<ExtensionContext["model"]>; applied?: string } }
 /** The values of a one-shot request's `--effort`: Pi's thinking levels, exactly as `pi --thinking` takes them (lowest first). */
 export const EFFORT_LEVELS: readonly ThinkingLevel[] = THINKING_LEVELS;
 const isEffortLevel = (value: string): value is ThinkingLevel => (EFFORT_LEVELS as readonly string[]).includes(value);
@@ -206,12 +208,13 @@ function parseOneShotArgs(word: string, rest: string): { prompt: string; effort?
     }
     if (!value) return { error: `orche ${mode}: --${name} needs a ${name === "effort" ? "level" : name === "profile" ? "profile name" : "value"}. ${OPTION_VALUES[name]}. ${optionUsageLine(mode, name)}` };
     if (!validOption(name, value)) return { error: `orche ${mode}: invalid --${name} "${value}". ${OPTION_VALUES[name]}. ${optionUsageLine(mode, name)}` };
-    if (mode === "direct" && name !== "effort") return { error: `orche direct: --${name} applies to orche_task workers and direct mode runs none; use it with /orche single|ultra|mdsd. Nothing was sent.` };
+    if (mode === "direct" && name === "summary-budget") return { error: `orche direct: --${name} applies to orche_task workers and direct mode runs none; use it with /orche single|ultra|mdsd. Nothing was sent.` };
     if (mode === LEGACY_STRONG_MODE && name === "profile") return { error: `orche strong: strong mode was merged into single and already selects the profile "strong"; for another profile use /orche single --profile ${value} <PROMPT>. Nothing was sent.` };
     given.set(name, value);
     tail = after;
   }
-  const profile = mode === "direct" ? {} : { profile: given.get("profile") ?? DEFAULT_PROFILE };
+  // Direct: --profile selects main's own model for the request (orchestrator = main); without it main keeps its model.
+  const profile = mode === "direct" ? (given.has("profile") ? { profile: given.get("profile")! } : {}) : { profile: given.get("profile") ?? DEFAULT_PROFILE };
   if (!given.size) return /\S/.test(rest) ? { prompt: rest, ...profile } : undefined;
   let prompt = tail.slice(1);
   // `--` ends the options (whitespace before it only separates, as before an option); ONE delimiter after it, then the prompt.
@@ -225,12 +228,35 @@ function parseOneShotArgs(word: string, rest: string): { prompt: string; effort?
   const summaryBudget = given.get("summary-budget") as SummaryBudgetProfile | undefined;
   return { prompt, ...(effort ? { effort } : {}), ...(summaryBudget ? { summaryBudget } : {}), ...profile };
 }
+/** The options of `/orche mode direct` (after the mode word): `--profile <NAME>` / `--effort <LEVEL>` (also `=`), each at most once. */
+function parseDirectModeOptions(rest: string): { value: "direct"; profile?: string; effort?: ThinkingLevel } | { error: string } {
+  const usage = "Usage: /orche mode direct [--profile <NAME>] [--effort <LEVEL>]. Nothing changed.";
+  const given = new Map<"profile" | "effort", string>();
+  const pattern = /^\s*--(profile|effort)(?:=|\s+|$)(\S*)/;
+  let tail = rest;
+  while (/\S/.test(tail)) {
+    const match = pattern.exec(tail);
+    if (!match) return { error: `orche mode direct: unexpected "${tail.trim().split(/\s+/)[0]}". ${usage}` };
+    const name = match[1] as "profile" | "effort";
+    const value = match[2]!;
+    if (given.has(name)) return { error: `orche mode direct: --${name} is given more than once. ${usage}` };
+    if (!value) return { error: `orche mode direct: --${name} needs a ${name === "effort" ? "level" : "profile name"}. ${OPTION_VALUES[name]}. ${usage}` };
+    if (!validOption(name, value)) return { error: `orche mode direct: invalid --${name} "${value}". ${OPTION_VALUES[name]}. ${usage}` };
+    given.set(name, value);
+    tail = tail.slice(match[0].length);
+  }
+  return { value: "direct", ...(given.has("profile") ? { profile: given.get("profile")! } : {}), ...(given.has("effort") ? { effort: given.get("effort") as ThinkingLevel } : {}) };
+}
 const ONE_SHOT = new RegExp(`^\\s*(${ONE_SHOT_WORDS.join("|")})(?:\\s([\\s\\S]*))?$`);
 /**
  * `/orche mode <mode> [--profile <NAME>]` (also `--profile=<NAME>`): the session's mode and profile, `default` when --profile is
- * omitted (direct: none, and --profile is refused). `strong` is single with the profile strong. Undefined: not a mode command.
+ * omitted; direct also takes `--effort <LEVEL>` (main's own model and thinking: orchestrator = main). `strong` is single with the
+ * profile strong. Undefined: not a mode command.
  */
-function parseModeArgs(args: string): { value?: MainMode; profile?: string; legacyStrong?: boolean } | { error: string } | undefined {
+function parseModeArgs(args: string): { value?: MainMode; profile?: string; effort?: ThinkingLevel; legacyStrong?: boolean } | { error: string } | undefined {
+  // Direct: `--profile <NAME>` and `--effort <LEVEL>`, each at most once, in any order (main's own model and thinking).
+  const direct = /^\s*mode\s+direct(?=\s|$)([\s\S]*)$/.exec(args);
+  if (direct) return parseDirectModeOptions(direct[1]!);
   const match = /^\s*mode(?:\s+(\S+)(\s+--profile(?:(?:=|\s+)(\S*))?)?)?\s*$/.exec(args);
   if (!match) {
     if (/^\s*mode\s+\S+\s+--profile(?=[\s=]|$)/.test(args)) return { error: "orche mode: --profile takes one profile name: /orche mode <single|ultra|mdsd> --profile <NAME>. Nothing changed." };
@@ -242,7 +268,6 @@ function parseModeArgs(args: string): { value?: MainMode; profile?: string; lega
   if (!legacyStrong && !isMainMode(word)) return undefined;
   if (flag === undefined) return legacyStrong ? { value: "single", legacyStrong } : word === "direct" ? { value: "direct" } : { value: word as MainMode, profile: DEFAULT_PROFILE };
   if (legacyStrong) return { error: `orche mode strong: strong mode was merged into single and already selects the profile "strong"; for another profile use /orche mode single --profile ${profile || "<NAME>"}. Nothing changed.` };
-  if (word === "direct") return { error: "orche mode direct: --profile applies to orche_task workers and direct mode runs none; use it with /orche mode single|ultra|mdsd. Nothing changed." };
   if (!profile) return { error: `orche mode ${word}: --profile needs a profile name. ${OPTION_VALUES.profile}. Usage: /orche mode ${word} --profile <NAME>. Nothing changed.` };
   if (!isProfileName(profile)) return { error: `orche mode ${word}: invalid --profile "${profile}". ${OPTION_VALUES.profile}. Nothing changed.` };
   return { value: word as MainMode, profile };
@@ -572,10 +597,17 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
     /** `mainCompaction` of the config file read at session start (defaults without a valid file): main's ratio compaction (main-compaction.ts). */
     let mainCompactionSettings: MainCompactionSettings = { ...DEFAULT_MAIN_COMPACTION };
     // Main session only: worker and sub-worker sessions are created with `noExtensions` and never load this extension.
-    const mainCompaction = new MainCompaction({ settings: () => mainCompactionSettings, canInterrupt: () => !oneShot && !heldBack.length });
+    /** Direct mode with `mainCompaction.direct: "model"` (default): the model prunes its own context (model-context.ts), no ctx.compact(). */
+    const modelDriven = () => state.effective === "direct" && mainCompactionSettings.enabled && mainCompactionSettings.direct === "model";
+    const mainCompaction = new MainCompaction({ settings: () => mainCompactionSettings, canInterrupt: () => !oneShot && !heldBack.length, modelDriven });
+    const modelContext = new ModelContext({ enabled: modelDriven, limit: contextWindow => mainThreshold(contextWindow, mainCompactionSettings) });
+    pi.registerTool(modelContext.tool());
+    modelContext.register(pi);
     mainCompaction.register(pi);
     /** `single.spawn` of the config file read at session start: whether the single worker is an orchestrator (orche_spawn). */
     let spawn: boolean = DEFAULT_SINGLE.spawn;
+    /** single.maxSubWorkers declared in main's orche_spawn schema (direct mode). */
+    let mainSpawnCap: number = DEFAULT_SINGLE.maxSubWorkers;
     /** `bashReview` of the config file read at session start (defaults without a valid file): main's Bash safety review (bash-review.ts). */
     let bashReview: BashReviewSettings = { ...DEFAULT_BASH_REVIEW };
     /** `direct` of the config file read at session start (defaults without a valid file): lean tools and Pi's read/edit in direct mode. */
@@ -608,6 +640,9 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
      * `pi.setThinkingLevel` (clamped to main's model, recorded in the session like `/thinking`, never in Pi's settings), and
      * {@link restoreMainThinking} sets the level main had back when the request ends.
      */
+    /** An effort change on the same model that the provider cannot make without losing main's cached prefix (cache-effort.ts). */
+    const refuseEffort = (model: ExtensionContext["model"] | undefined, effort: ThinkingLevel) =>
+      needsCacheEffortProtection(model) && (!supportsCachePreservingEffort(model) || (model?.api === "anthropic-messages" && (effort === "off" || pi.getThinkingLevel() === "off")));
     const applyEffort = (request: OneShotRequest, effort: ThinkingLevel, ui: ExtensionContext["ui"], model?: ExtensionContext["model"]) => {
       if (request.mode !== "direct") {
         ui.notify(`orche ${request.mode}: this request's orche_task assignments start at effort ${effort} (each worker's model may clamp it; the result shows the level used). Main keeps its own thinking (${pi.getThinkingLevel()}); later requests use the usual levels.`, "info");
@@ -616,7 +651,7 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       // Main's native Pi session is outside orche's worker payload hook. The CLIProxyAPI
       // Claude bridge cannot replay message-level effort changes, so do not silently
       // invalidate its warm prefix with a one-shot direct request.
-      if (needsCacheEffortProtection(model) && (!supportsCachePreservingEffort(model) || (model?.api === "anthropic-messages" && (effort === "off" || pi.getThinkingLevel() === "off"))) && effort !== pi.getThinkingLevel()) {
+      if (refuseEffort(model, effort) && effort !== pi.getThinkingLevel()) {
         request.effort = undefined;
         ui.notify("orche direct: effort " + effort +
           " was NOT applied. This provider has no advertised cache-preserving effort switch; retained " +
@@ -640,13 +675,38 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
     const oneShotArgs = () => state.overriding
       ? { oneShot: { session: state.session, sessionProfile: state.sessionProfile, ...(oneShot && isDelegatingMode(state.effective) ? { ...(oneShot.effort ? { effort: oneShot.effort } : {}), ...(oneShot.summaryBudget ? { summaryBudget: oneShot.summaryBudget } : {}) } : {}) } }
       : {};
-    const endOneShot = (ui: ExtensionContext["ui"]) => {
-      if (!oneShot) return;
+    /**
+     * Direct mode, `orchestrator = main`: main's model and thinking from `profile`'s orchestrator tier of the config file in force now
+     * (main-model.ts applyDirectTier), `effort` over its thinking. Returns what main runs on now, for the notice.
+     */
+    const applyDirectProfile = async (ctx: ExtensionCommandContext, profile: string, effort: ThinkingLevel | undefined): Promise<string> => {
+      const found = await discoverConfiguredMainMode({ cwd: ctx.cwd, agentDir: options.agentDir ?? getAgentDir(), projectTrusted: ctx.isProjectTrusted() });
+      let candidates: ReturnType<typeof profileTiers>["orchestrators"] = [];
+      try { candidates = profileTiers(found.models, found.profiles, profile).orchestrators; } catch { candidates = []; }
+      const applied = await applyDirectTier(pi, ctx, candidates, { ...(effort ? { effort } : {}), refuseEffort });
+      for (const warning of applied.warnings) ctx.ui.notify(warning, "warning");
+      const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no model selected";
+      return `${model} ${pi.getThinkingLevel()}${applied.source ? ` (${applied.source}${effort ? `, --effort ${effort}` : ""})` : effort ? ` (--effort ${effort}; the profile sets no orchestrator)` : " (the profile sets no orchestrator: main keeps its model)"}`;
+    };
+    /** Main's model back to the one before a direct request's `--profile`, unless someone changed it since (their choice stays). */
+    const restoreMainModel = async (request: OneShotRequest | undefined, model: ExtensionContext["model"] | undefined) => {
+      const saved = request?.mainModel;
+      if (!saved?.before) return;
+      request!.mainModel = undefined;
+      const now = model ? `${model.provider}/${model.id}` : undefined;
+      if (now !== saved.applied || now === `${saved.before.provider}/${saved.before.id}`) return;
+      try { await pi.setModel(saved.before); } catch { /* the session may be gone */ }
+    };
+    /** Ends the one-shot request: its mode, and main's model (await the result before queued prompts start) and thinking. */
+    const endOneShot = (ui: ExtensionContext["ui"], model?: ExtensionContext["model"]): Promise<void> => {
+      if (!oneShot) return Promise.resolve();
       const ended = oneShot;
       oneShot = undefined;
-      restoreMainThinking(ended);
+      // Thinking right away when the model stays (as before); after the model otherwise (a model switch may clamp the level).
+      const restored = ended.mainModel?.before ? restoreMainModel(ended, model).then(() => restoreMainThinking(ended)) : (restoreMainThinking(ended), Promise.resolve());
       state.setOverride();
       try { showMode({ ui }); } catch { /* the UI may be gone */ }
+      return restored;
     };
     /**
      * Send what a one-shot run held back, in order, once it has settled: called from `agent_settled`, where Pi runs each prompt and
@@ -750,13 +810,17 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       const found = await discoverConfiguredMainMode({ cwd: ctx.cwd, agentDir: options.agentDir ?? getAgentDir(), projectTrusted: ctx.isProjectTrusted() });
       // A legacy `mainMode: "strong"` is single with the profile strong (when the config defines it, else default).
       const knownProfiles = profileNames(found.profiles);
-      state.setConfig(found.mode, found.path, { profiles: knownProfiles, directTools: found.direct?.tools ?? DEFAULT_DIRECT.tools, ...(found.legacyMode === LEGACY_STRONG_MODE ? { profile: knownProfiles.includes(LEGACY_STRONG_MODE) ? LEGACY_STRONG_MODE : DEFAULT_PROFILE } : {}) });
+      const foundCompaction = found.mainCompaction ?? DEFAULT_MAIN_COMPACTION;
+      state.setConfig(found.mode, found.path, { profiles: knownProfiles, directTools: found.direct?.tools ?? DEFAULT_DIRECT.tools, spawn: found.spawn ?? DEFAULT_SINGLE.spawn, modelContext: foundCompaction.enabled && foundCompaction.direct === "model", ...(found.legacyMode === LEGACY_STRONG_MODE ? { profile: knownProfiles.includes(LEGACY_STRONG_MODE) ? LEGACY_STRONG_MODE : DEFAULT_PROFILE } : {}) });
       warningSettings = found.contextWarning ?? { ...DEFAULT_CONTEXT_WARNING, thresholds: [...DEFAULT_CONTEXT_WARNING.thresholds] };
       warningState = { warnedLevel: 0 };
       mainCompactionSettings = found.mainCompaction ?? { ...DEFAULT_MAIN_COMPACTION };
       mainCacheSettings = found.mainCache ?? defaultMainCache();
       lastTurnStartAt = 0;
       spawn = found.spawn ?? DEFAULT_SINGLE.spawn;
+      // orche_spawn's per-call cap is part of its schema: re-declared when this config's single.maxSubWorkers differs.
+      const cap = found.maxSubWorkers ?? DEFAULT_SINGLE.maxSubWorkers;
+      if (cap !== mainSpawnCap) { mainSpawnCap = cap; registerMainSpawn(cap); }
       bashReview = found.bashReview ?? { ...DEFAULT_BASH_REVIEW };
       directSettings = found.direct ?? { ...DEFAULT_DIRECT };
       bashTimeoutSettings = found.bashTimeout ?? { ...DEFAULT_BASH_TIMEOUT };
@@ -767,17 +831,36 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       configuredProfiles = found.profiles;
       // Removed settings (e.g. single.pipeline, single.mainReview) are ignored: the file still loads; say so once per session start.
       for (const warning of found.warnings ?? []) ctx.ui.notify(warning, "warning");
-      // models.main: the Pi session's model and thinking, once at a fresh session start; the user's own choices are kept.
-      const main = await applyMainModel(pi, ctx, event.reason, found.models?.main);
-      mainModel = { ...(found.models?.main ? { configured: found.models.main } : {}), ...(main.applied ? { applied: main.applied } : {}), ...(main.skipped ? { skipped: main.skipped } : {}) };
-      for (const warning of main.warnings) ctx.ui.notify(warning, "warning");
-      // The floor of implicit thinking inheritance: models.main's level when the config sets one, else main's level now (after
-      // models.main was applied at a fresh start; a resumed or reloaded session takes the level it has at this start).
-      thinkingFloor = found.models?.main?.thinking ? { level: found.models.main.thinking, source: "models.main" } : { level: pi.getThinkingLevel(), source: "session start" };
       longResponse.reset();
       // Not known until main's own run (before_agent_start); workers started before it read Pi's command list (knownSkills).
       mainSkills = undefined;
       state.restore(ctx.sessionManager.getBranch());
+      // Main's model and thinking, once at a fresh session start; the user's own choices are kept. Direct mode: main is the
+      // orchestrator, so the session profile's orchestrator tier applies (applyDirectTier); `--model` and `--thinking` each keep
+      // theirs. Otherwise, and in direct without any orchestrator tier: models.main.
+      let directCandidates: ReturnType<typeof profileTiers>["orchestrators"] = [];
+      if (state.session === "direct") {
+        try { directCandidates = profileTiers(found.models, found.profiles, state.sessionProfile).orchestrators; }
+        catch (error) { ctx.ui.notify(`orche direct: ${error instanceof Error ? error.message : String(error)}; keeping the session's model.`, "warning"); }
+      }
+      if (directCandidates.length) {
+        const skipped = freshStartSkip(ctx, event.reason);
+        const cli = cliChoice();
+        if (skipped) mainModel = { skipped };
+        else if (cli.model && cli.thinking) mainModel = { skipped: "the command line chose the model and thinking" };
+        else {
+          const applied = await applyDirectTier(pi, ctx, directCandidates, { keepModel: cli.model, keepThinking: cli.thinking });
+          for (const warning of applied.warnings) ctx.ui.notify(warning, "warning");
+          mainModel = applied.model ? { applied: { model: applied.model, thinking: applied.thinking, ...(ctx.model?.contextWindow ? { contextWindow: ctx.model.contextWindow } : {}) } } : { skipped: "no orchestrator tier could be applied" };
+        }
+      } else {
+        const main = await applyMainModel(pi, ctx, event.reason, found.models?.main);
+        mainModel = { ...(found.models?.main ? { configured: found.models.main } : {}), ...(main.applied ? { applied: main.applied } : {}), ...(main.skipped ? { skipped: main.skipped } : {}) };
+        for (const warning of main.warnings) ctx.ui.notify(warning, "warning");
+      }
+      // The floor of implicit thinking inheritance: models.main's level when the config sets one, else main's level now (after
+      // models.main was applied at a fresh start; a resumed or reloaded session takes the level it has at this start).
+      thinkingFloor = found.models?.main?.thinking ? { level: found.models.main.thinking, source: "models.main" } : { level: pi.getThinkingLevel(), source: "session start" };
       restoredLedgers = latestLedgers(ctx.sessionManager.getBranch());
       workers?.restoreLedgers(restoredLedgers);
       lastUi = ctx.ui;
@@ -816,6 +899,8 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
         .then(recovered => { if (recovered.length) ctx.ui.notify(`orche: closed ${recovered.length} orphaned task record${recovered.length === 1 ? "" : "s"} as interrupted (their process ended while running).`, "info"); })
         .catch(() => undefined);
       state.apply();
+      // A session that starts (or resumes) above the notice level gets context_prune at once (model-context.ts).
+      modelContext.activate(pi, ctx);
       showMode(ctx);
       if (found.error) ctx.ui.notify(`orche: ${found.error}; using the default mode ${state.session}`, "warning");
       // `strong` was merged into single: the config loader's warning (found.warnings) says so with the profile it maps to.
@@ -864,14 +949,20 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
     // After a long main response failed without a tool call (long-response.ts), every model request of this session gets a short
     // request-local note at the end of its context (Pi's auto-retry included: `context` runs before each request) until a response
     // completes or the user aborts. Appended last, so the cached prefix of the request stays the same; never stored in the session.
-    pi.on("context", event => {
+    pi.on("context", (event, ctx) => {
       // Main's tool images (screenshots) in the same request-local batches as a worker's (image-context.ts): once the images since
       // the last pruning point exceed 8 or 8 MB, older tool images are replaced by a short note down to the newest 4 / 4 MB; user
       // attachments and the transcript stay as they are. Unchanged (same array) without enough images.
       const projected = projectImageContext(event.messages, IMAGE_CONTEXT_LIMITS);
-      const note = longResponse.guidance();
-      if (!note) return projected === event.messages ? undefined : { messages: [...projected] as typeof event.messages };
-      return { messages: [...projected, { role: "custom", customType: LONG_RESPONSE_GUIDANCE_TYPE, content: note, display: false, timestamp: Date.now() } as (typeof event.messages)[number]] };
+      // Direct mode, model-driven context (model-context.ts): usage, limit and the largest prunable results, from 80% of the limit on.
+      let contextNote: string | undefined;
+      try { contextNote = modelContext.note(pi, ctx); } catch { contextNote = undefined; }
+      const notes = [
+        ...(contextNote ? [{ role: "custom", customType: MODEL_CONTEXT_NOTE_TYPE, content: contextNote, display: false, timestamp: Date.now() }] : []),
+        ...((note => note ? [{ role: "custom", customType: LONG_RESPONSE_GUIDANCE_TYPE, content: note, display: false, timestamp: Date.now() }] : [])(longResponse.guidance())),
+      ] as (typeof event.messages)[number][];
+      if (!notes.length) return projected === event.messages ? undefined : { messages: [...projected] as typeof event.messages };
+      return { messages: [...projected, ...notes] };
     });
     pi.on("message_update", event => { longResponse.messageUpdate(event.message as Parameters<LongResponseWatch["messageUpdate"]>[0]); });
     // Every mode: advise the user (not the model) when main's context fills up (context-warning.ts); direct mode names single mode,
@@ -1120,7 +1211,7 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
           || (message.customType === TASK_RESULT_TYPE && typeof message.details?.job === "string" && oneShot.jobs.has(message.details.job));
         if (!own) {
           const mode = oneShot.mode;
-          endOneShot(ctx.ui);
+          void endOneShot(ctx.ui, ctx.model);
           ctx.ui.notify(`orche: a message from outside the one-shot /orche ${mode} request arrived (${message.customType ?? "custom"}); the rest of this run follows the session's mode (${state.session}).`, "info");
         }
       }
@@ -1139,14 +1230,15 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
     pi.on("agent_end", () => { pendingNotes.clear(); });
     // A settled session runs no queued continuation: no user prompt is still queued (Esc returned them to the editor).
     // A one-shot request ends with its run; what it held back runs next, each as its own run (Pi starts them after this event).
-    pi.on("agent_settled", (event, ctx) => {
+    pi.on("agent_settled", async (event, ctx) => {
       // A run main-compaction.ts interrupted for a mid-run compaction is not a user abort (it continues after the summary).
       const aborted = mainCompaction.effectiveAborted(event.aborted);
       resetQueued();
       // Not at agent_end: Pi's auto-retry starts after it, and the note must reach that retry.
       longResponse.settled(aborted);
       if (!oneShot && !heldBack.length) return;
-      endOneShot(ctx.ui);
+      // A direct request's --profile model goes back before what it held back starts.
+      await endOneShot(ctx.ui, ctx.model);
       releaseHeldBack(ctx.ui, aborted);
     });
     pi.registerMessageRenderer(TASK_RESULT_TYPE, renderJobResultMessage);
@@ -1171,7 +1263,7 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
 
     // (2) Delegation, one-turn overrides and worker/session controls.
     pi.registerCommand("orche", {
-      description: "/orche single <prompt>: delegate one request to one worker. /orche ultra <prompt>: one request with quality-first ultra orchestration. /orche mdsd <prompt>: one request with the MDSD search policy (diversified exploration paths, integration, adaptive search, verification; docs/mdsd.md). /orche direct <prompt>: edit directly for one turn. These one-shot commands leave the session's mode as it is and start only when the session is idle; with task ledgers (single.ledger) a task started by such a request keeps its mode and profile when continued, otherwise later turns run in the session's mode and profile. /orche <mode> --profile <name> <prompt> (not direct): the request's orche_task workers (orchestrator, sub-workers, advisor, routes) run on that model profile of orche.config.json \"profiles\"; omitted, the profile is default (the top-level models). The former /orche strong <prompt> is /orche single --profile strong <prompt>. /orche <mode> --effort <off|minimal|low|medium|high|xhigh|max> <prompt>: the same request at that reasoning effort: every orche_task assignment it starts runs at it (also over a models tier's own level; tiers with thinking \"main\" take it too), /orche direct runs main at it for that run; each model clamps it, and Pi's settings, the session's thinking level for later turns and orche.config.json stay as they are. /orche <mode> --summary-budget <standard|compact> <prompt> (not direct; combinable with --effort and --profile, any order, each once): the request's orche_task assignments compact with that summary budget (compact: half the standard one). In every mode, a worker's Task DAG node marked read:true (simple reading) runs at low effort with read-only tools. /orche mode [single|ultra|mdsd|direct] [--profile <name>]: show/set the session's delegation mode and model profile (default when --profile is omitted). /orche workers: list workers. /orche stop <id>|all: dispose workers. /orche records: list this session's recent task records (transcripts and manifests of orche tasks). /orche splits [days]: the orchestrator's split decisions over all sessions (split rate, criteria, cost and time), optionally of the last N days. /orche models: the main, orchestrator, worker and advisor models of the profile in force and where each comes from (config, profile, inherited, Pi), the defined profiles, and whether the advisor (single.advisor) is on. /orche cancel: stop the active task. /orche detach: stop waiting for the background task (it keeps running; its result arrives as a message). /orche doctor: check pi-orche's dependencies (npm packages and native bindings, Node.js, git, orche.config.json, configured models) and say what to do when something is wrong. /orche install-deps: install missing npm dependencies; lists what needs a manual step.",
+      description: "/orche single <prompt>: delegate one request to one worker. /orche ultra <prompt>: one request with quality-first ultra orchestration. /orche mdsd <prompt>: one request with the MDSD search policy (diversified exploration paths, integration, adaptive search, verification; docs/mdsd.md). /orche direct <prompt>: edit directly for one turn. These one-shot commands leave the session's mode as it is and start only when the session is idle; with task ledgers (single.ledger) a task started by such a request keeps its mode and profile when continued, otherwise later turns run in the session's mode and profile. /orche <mode> --profile <name> <prompt>: the request's orche_task workers (orchestrator, sub-workers, advisor, routes) run on that model profile of orche.config.json \"profiles\"; omitted, the profile is default (the top-level models); in direct, main itself (the orchestrator) runs that request on the profile's orchestrator model, and both come back afterwards. The former /orche strong <prompt> is /orche single --profile strong <prompt>. /orche <mode> --effort <off|minimal|low|medium|high|xhigh|max> <prompt>: the same request at that reasoning effort: every orche_task assignment it starts runs at it (also over a models tier's own level; tiers with thinking \"main\" take it too), /orche direct runs main at it for that run; each model clamps it, and Pi's settings, the session's thinking level for later turns and orche.config.json stay as they are. /orche <mode> --summary-budget <standard|compact> <prompt> (not direct; combinable with --effort and --profile, any order, each once): the request's orche_task assignments compact with that summary budget (compact: half the standard one). In every mode, a worker's Task DAG node marked read:true (simple reading) runs at low effort with read-only tools. /orche mode [single|ultra|mdsd|direct] [--profile <name>]: show/set the session's delegation mode and model profile (default when --profile is omitted); /orche mode direct [--profile <name>] [--effort <level>] also switches main to the profile's orchestrator model and thinking. /orche workers: list workers. /orche stop <id>|all: dispose workers. /orche records: list this session's recent task records (transcripts and manifests of orche tasks). /orche splits [days]: the orchestrator's split decisions over all sessions (split rate, criteria, cost and time), optionally of the last N days. /orche models: the main, orchestrator, worker and advisor models of the profile in force and where each comes from (config, profile, inherited, Pi), the defined profiles, and whether the advisor (single.advisor) is on. /orche cancel: stop the active task. /orche detach: stop waiting for the background task (it keeps running; its result arrives as a message). /orche doctor: check pi-orche's dependencies (npm packages and native bindings, Node.js, git, orche.config.json, configured models) and say what to do when something is wrong. /orche install-deps: install missing npm dependencies; lists what needs a manual step.",
       // Read-only: the current roster supplies `stop <id>`; completion never creates, starts or stops workers.
       getArgumentCompletions: prefix => {
         let ids: string[] = [];
@@ -1264,21 +1356,23 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
         };
         if (parsed.mode === "mode") {
           if (parsed.value) {
-            const selected = parsed.value === "direct" ? { profile: DEFAULT_PROFILE } : await commandProfile(`mode ${parsed.legacyStrong ? LEGACY_STRONG_MODE : parsed.value}`, parsed.profile, parsed.legacyStrong);
+            const selected = await commandProfile(`mode ${parsed.legacyStrong ? LEGACY_STRONG_MODE : parsed.value}`, parsed.profile, parsed.legacyStrong);
             if ("error" in selected) { ctx.ui.notify(selected.error, "warning"); return; }
             if (selected.note) ctx.ui.notify(selected.note, "info");
             state.choose(parsed.value, selected.profile);
+            // Direct: main is the orchestrator; it switches to the profile's orchestrator model and thinking now (--effort over it).
+            const main = parsed.value === "direct" ? await applyDirectProfile(ctx, selected.profile, parsed.effort) : undefined;
             showMode(ctx);
-            ctx.ui.notify(`orche mode: ${parsed.value}${parsed.value === "direct" ? "" : ` · profile ${selected.profile}`} (saved in this session)`, "info");
+            ctx.ui.notify(`orche mode: ${parsed.value} · profile ${selected.profile} (saved in this session)${main ? `; main: ${main}` : ""}`, "info");
             return;
           }
           const { source, path } = state.source;
-          ctx.ui.notify(`orche mode: ${state.session}${state.session === "direct" ? "" : ` · profile ${state.sessionProfile}`} (${source === "config" ? `config ${path ?? ""}`.trim() : source === "session" ? "set with /orche mode in this session" : "default"})`, "info");
+          ctx.ui.notify(`orche mode: ${state.session} · profile ${state.sessionProfile} (${source === "config" ? `config ${path ?? ""}`.trim() : source === "session" ? "set with /orche mode in this session" : "default"})`, "info");
           return;
         }
         {
           // The request's profile (default when --profile is omitted; none in direct), checked before anything starts.
-          const selected = parsed.mode === "direct" ? { profile: DEFAULT_PROFILE } : await commandProfile(parsed.legacyStrong ? LEGACY_STRONG_MODE : parsed.mode, parsed.profile, parsed.legacyStrong);
+          const selected = parsed.mode === "direct" && parsed.profile === undefined ? { profile: state.sessionProfile } : await commandProfile(parsed.legacyStrong ? LEGACY_STRONG_MODE : parsed.mode, parsed.profile, parsed.legacyStrong);
           if ("error" in selected) { ctx.ui.notify(selected.error, "warning"); return; }
           // A one-shot request starts only from an idle session (its own run, in its mode); while busy it is refused, never queued as an
           // ordinary prompt that would lose its mode (busyRefusal).
@@ -1290,7 +1384,15 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
           const request: OneShotRequest = { mode: parsed.mode, profile: selected.profile, jobs: new Set<string>(), answering: false, ...(parsed.effort ? { effort: parsed.effort } : {}), ...(parsed.summaryBudget ? { summaryBudget: parsed.summaryBudget } : {}) };
           oneShot = request;
           state.setOverride(parsed.mode, selected.profile);
-          if (parsed.effort) applyEffort(request, parsed.effort, ctx.ui, ctx.model);
+          // Direct with --profile: main runs this request on the profile's orchestrator model and thinking (--effort over it),
+          // and both go back when it ends. Without --profile, --effort alone changes main's thinking as before.
+          if (parsed.mode === "direct" && parsed.profile !== undefined) {
+            const before = { model: ctx.model, thinking: pi.getThinkingLevel() };
+            const main = await applyDirectProfile(ctx, selected.profile, parsed.effort);
+            request.mainModel = { ...(before.model ? { before: before.model } : {}), applied: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined };
+            if (pi.getThinkingLevel() !== before.thinking) request.mainThinking = { before: before.thinking, applied: pi.getThinkingLevel() };
+            ctx.ui.notify(`orche direct: main runs this request on profile ${selected.profile}: ${main}; back to ${before.model ? `${before.model.provider}/${before.model.id} ` : ""}${before.thinking} when it ends.`, "info");
+          } else if (parsed.effort) applyEffort(request, parsed.effort, ctx.ui, ctx.model);
           if (parsed.summaryBudget) ctx.ui.notify(`orche ${parsed.mode}: this request's orche_task assignments compact with the ${parsed.summaryBudget} summary budget; later requests use the standard one.`, "info");
           showMode(ctx);
           // Keep the command pending until the turn it started has settled: one-shot modes (--print / --mode json)
@@ -1313,7 +1415,7 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
             clearTimeout(startTimer);
             for (const off of unsubscribe) off();
             // Its run's agent_settled ended it already; a prompt that started no run (or one the override ended) ends it here.
-            if (oneShot === request) endOneShot(ctx.ui);
+            if (oneShot === request) await endOneShot(ctx.ui, ctx.model);
           }
           return;
         }
@@ -1407,6 +1509,38 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
         });
       },
     });
+
+    // Direct mode's own sub-workers (docs/direct-mode.md "Sub-workers"): main is the orchestrator, so orche_spawn runs exactly as a
+    // single orchestrator's (WorkerPool.mainSpawnContext). One spawn context per main run: the verification cap counts per run, and
+    // the run's end (or the session's) cancels what it started. Delegating modes never declare it (mode.ts blockedTools).
+    let mainRun = 0;
+    let spawnRun: { run: number; controller: AbortController; context?: SpawnContext | string } | undefined;
+    const endSpawnRun = () => { spawnRun?.controller.abort(new Error("main's run ended")); spawnRun = undefined; };
+    pi.on("agent_start", () => { mainRun += 1; });
+    pi.on("agent_settled", () => { endSpawnRun(); });
+    pi.on("session_shutdown", () => { endSpawnRun(); });
+    const registerMainSpawn = (maxSubWorkers: number) => {
+      const inner = createSpawnTool(() => spawnRun?.context ?? "orche_spawn is not ready.", { maxSubWorkers });
+      pi.registerTool(({
+        ...inner,
+        description: `Run up to ${maxSubWorkers} sub-workers in parallel, each in a fresh session, and wait for all of them: independent parts (each writer owns disjoint files), an isolated game-asset/video specialist, or fresh read-only verifiers. Sub-workers see only their request and cannot spawn.`,
+        parameters: compactSpawnParametersFor(maxSubWorkers),
+        execute: async (id, params, signal, onUpdate, ctx) => {
+          if (state.effective !== "direct") return { content: [{ type: "text", text: `orche_spawn belongs to direct mode; in orche mode ${state.effective} delegate with orche_task.` }], details: undefined, isError: true } as never;
+          if (!spawnRun || spawnRun.run !== mainRun) { endSpawnRun(); spawnRun = { run: mainRun, controller: new AbortController() }; }
+          const run = spawnRun;
+          run.context ??= await pool().mainSpawnContext({
+            cwd: ctx.cwd, ...(ctx.model ? { model: ctx.model } : {}), ...(options.inheritProviders !== false ? { modelRegistry: ctx.modelRegistry } : {}),
+            thinking: pi.getThinkingLevel(), projectTrusted: ctx.isProjectTrusted(), profile: state.effectiveProfile, signal: run.controller.signal,
+            currentSession: currentSession(ctx),
+            onProgress: lines => { try { ctx.ui.setStatus("orche", lines.at(-1)); } catch { /* no UI */ } },
+            onSpawned: () => { try { ctx.ui.setStatus("orche", undefined); } catch { /* no UI */ } },
+          });
+          return inner.execute(id, params, signal, onUpdate, ctx);
+        },
+      }) as ToolDefinition);
+    };
+    registerMainSpawn(mainSpawnCap);
 
     pi.registerTool({
       name: "orche_task_status",

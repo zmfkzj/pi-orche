@@ -41,11 +41,13 @@ describe("direct settings (orche.config.json direct, bashTimeout)", () => {
     expect(() => parseBashTimeoutConfig({ enabled: "yes" })).toThrow("config.bashTimeout.enabled: expected boolean");
   });
 
-  it("lean direct switches off exactly the five unused schemas; full and the delegating modes are unchanged", () => {
+  it("lean direct switches off exactly the five unused schemas; full keeps them; delegating modes never carry orche_spawn/context_prune", () => {
     expect(LEAN_DIRECT_OFF).toEqual(["find", "ls", "ast_search", "ast_rewrite", "diagnostics"]);
     expect(blockedTools("direct")).toEqual(["orche_task", "orche_task_status", "orche_task_message", "orche_task_attach", ...LEAN_DIRECT_OFF]);
     expect(blockedTools("direct", "full")).toEqual(["orche_task", "orche_task_status", "orche_task_message", "orche_task_attach"]);
-    for (const mode of ["single", "ultra", "mdsd"] as const) for (const tools of ["lean", "full"] as const) expect(blockedTools(mode, tools)).toEqual(["edit", "write", "ast_rewrite"]);
+    for (const mode of ["single", "ultra", "mdsd"] as const) for (const tools of ["lean", "full"] as const) expect(blockedTools(mode, tools)).toEqual(["edit", "write", "ast_rewrite", "orche_spawn", "context_prune"]);
+    // single.spawn off and mainCompaction.direct "api": direct carries neither orche_spawn nor context_prune.
+    expect(blockedTools("direct", { spawn: false, modelContext: false })).toEqual(["orche_task", "orche_task_status", "orche_task_message", "orche_task_attach", ...LEAN_DIRECT_OFF, "orche_spawn", "context_prune"]);
   });
 
   it("fills only a missing bash timeout and keeps the model's own", () => {

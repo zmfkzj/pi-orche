@@ -42,6 +42,20 @@ export interface MainModelResult {
   warnings: string[];
 }
 
+/** Why a session start keeps the session's own model (resumed, reloaded, forked, or with history of its own); undefined when fresh. */
+export function freshStartSkip(ctx: Pick<ExtensionContext, "sessionManager">, reason: string): string | undefined {
+  if (!MAIN_MODEL_START_REASONS.includes(reason)) return `the session was ${reason === "reload" ? "reloaded" : reason === "resume" ? "resumed" : reason === "fork" ? "forked" : reason} and keeps its own model`;
+  // A fresh session holds only Pi's initial model and thinking entries (one each); more, or any message, is the session's own.
+  const branch = ctx.sessionManager.getBranch();
+  const count = (type: string) => branch.filter(entry => entry.type === type).length;
+  if (count("message") > 0 || count("model_change") > 1 || count("thinking_level_change") > 1) return "the session already has its own history or model choice";
+  return undefined;
+}
+/** What the command line chose itself, each on its own: the model (`--model`, `--models`, `--provider`) and the thinking (`--thinking`). */
+export function cliChoice(argv: readonly string[] = process.argv): { model: boolean; thinking: boolean } {
+  return { model: argv.some(arg => arg === "--model" || arg === "--models" || arg === "--provider" || /^--(?:model|models|provider)=/.test(arg)), thinking: argv.some(arg => arg === "--thinking" || arg.startsWith("--thinking=")) };
+}
+
 export async function applyMainModel(
   pi: Pick<ExtensionAPI, "setModel" | "setThinkingLevel" | "getThinkingLevel">,
   ctx: Pick<ExtensionContext, "modelRegistry" | "sessionManager">,
@@ -50,13 +64,11 @@ export async function applyMainModel(
   argv: readonly string[] = process.argv,
 ): Promise<MainModelResult> {
   if (!tier) return { warnings: [] };
-  if (!MAIN_MODEL_START_REASONS.includes(reason)) return { skipped: `the session was ${reason === "reload" ? "reloaded" : reason === "resume" ? "resumed" : reason === "fork" ? "forked" : reason} and keeps its own model`, warnings: [] };
+  const skip = freshStartSkip(ctx, reason);
+  if (skip && !MAIN_MODEL_START_REASONS.includes(reason)) return { skipped: skip, warnings: [] };
   const flag = argv.find(arg => MODEL_CLI_FLAGS.includes(arg));
   if (flag) return { skipped: `the command line chose the model (${flag})`, warnings: [] };
-  // A fresh session holds only Pi's initial model and thinking entries (one each); more, or any message, is the session's own.
-  const branch = ctx.sessionManager.getBranch();
-  const count = (type: string) => branch.filter(entry => entry.type === type).length;
-  if (count("message") > 0 || count("model_change") > 1 || count("thinking_level_change") > 1) return { skipped: "the session already has its own history or model choice", warnings: [] };
+  if (skip) return { skipped: skip, warnings: [] };
   const slash = tier.model.indexOf("/");
   const found = ctx.modelRegistry.find(tier.model.slice(0, slash), tier.model.slice(slash + 1));
   if (!found) return { skipped: `${tier.model} is not in Pi's model list`, warnings: [`orche: models.main ${tier.model} is not in Pi's model list (see /model); keeping the session's model.`] };
@@ -65,6 +77,49 @@ export async function applyMainModel(
   if (!await pi.setModel(model)) return { skipped: `${tier.model} has no credentials`, warnings: [`orche: models.main ${tier.model} has no configured credentials; keeping the session's model.`] };
   if (tier.thinking) pi.setThinkingLevel(tier.thinking);
   return { applied: { model: tier.model, thinking: pi.getThinkingLevel(), contextWindow: model.contextWindow }, warnings: [] };
+}
+
+/**
+ * Direct mode's model and effort (docs/direct-mode.md "Profiles"): in direct, main is the orchestrator (`orchestrator = main`), so
+ * main runs on the profile's orchestrator tier of orche.config.json, resolved as orche_task resolves it (routing.ts profileTiers:
+ * `profiles.<name>.orchestrator`, then `models.orchestrator`; `null` drops the profile's own; `{ "model": "main" }` keeps main's
+ * model). The first candidate Pi can use wins (in Pi's model list, with credentials; `extendedContext` as for workers); the rest
+ * are warnings. Thinking: `effort` (`--effort`) over the tier's own level (`thinking: "main"` or none keeps main's). `keepModel` /
+ * `keepThinking`: the command line chose them (`--model`, `--thinking`) and they stay, each on its own. `refuseEffort`: an
+ * effort-only change the provider cannot make without losing its cached prefix (cache-effort.ts); a model change starts a new
+ * cache anyway, so its effort always applies.
+ */
+export async function applyDirectTier(
+  pi: Pick<ExtensionAPI, "setModel" | "setThinkingLevel" | "getThinkingLevel">,
+  ctx: Pick<ExtensionContext, "modelRegistry" | "model">,
+  candidates: ProfileTiers["orchestrators"],
+  options: { effort?: ThinkingLevel; keepModel?: boolean; keepThinking?: boolean; refuseEffort?: (model: ExtensionContext["model"], level: ThinkingLevel) => boolean } = {},
+): Promise<{ model?: string; thinking?: string; source?: string; warnings: string[] }> {
+  const warnings: string[] = [];
+  const current = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+  let chosen: { key: string; tier: TierSettings } | undefined;
+  let changedModel = false;
+  for (const [index, candidate] of candidates.entries()) {
+    const next = candidates[index + 1];
+    const fallback = next ? `trying ${next.key} ${next.tier.model}` : "keeping main's model";
+    if (inheritsMain(candidate.tier) || options.keepModel) { chosen = candidate; break; }
+    const slash = candidate.tier.model.indexOf("/");
+    const found = ctx.modelRegistry.find(candidate.tier.model.slice(0, slash), candidate.tier.model.slice(slash + 1));
+    if (!found) { warnings.push(`orche direct: ${candidate.key} ${candidate.tier.model} is not in Pi's model list (see /model); ${fallback}.`); continue; }
+    const model = withExtendedContext(found, candidate.tier.extendedContext).model;
+    const same = !!ctx.model && ctx.model.provider === model.provider && ctx.model.id === model.id && ctx.model.contextWindow === model.contextWindow;
+    if (!same && !await pi.setModel(model)) { warnings.push(`orche direct: ${candidate.key} ${candidate.tier.model} has no configured credentials; ${fallback}.`); continue; }
+    changedModel = !same;
+    chosen = candidate;
+    break;
+  }
+  const level = options.effort ?? tierThinking(chosen?.tier);
+  if (level && !options.keepThinking && level !== pi.getThinkingLevel()) {
+    if (!changedModel && options.refuseEffort?.(ctx.model, level)) warnings.push(`orche direct: thinking ${level} was NOT applied: this provider has no cache-preserving effort switch, so main keeps ${pi.getThinkingLevel()} on the same model (a new session or another model can start at ${level}).`);
+    else pi.setThinkingLevel(level);
+  }
+  const model = chosen && !inheritsMain(chosen.tier) && !options.keepModel ? chosen.tier.model : current;
+  return { ...(model ? { model } : {}), thinking: pi.getThinkingLevel(), ...(chosen ? { source: chosen.key } : {}), warnings };
 }
 
 /**
@@ -155,6 +210,6 @@ export function formatModelTiers(view: ModelTiersView): string {
     `- profiles (select with --profile <name>; omitted: ${DEFAULT_PROFILE}): ${names.map(describeProfile).join("; ")}`,
     ...(unknownProfile ? [`Profile ${profile} is not defined: orche_task refuses it until it is defined or another profile is selected (/orche mode <mode> --profile <name>). ${unknownProfile}`] : []),
     ...(tiers.orchestrators.length || worker || tiers.advisors.length ? ["A configured model that orche's runtime cannot resolve is replaced by the inherited one, with a warning in the task result."] : []),
-    ...(view.mode === "direct" ? ["Direct mode: main does the work itself; only models.main applies."] : []),
+    ...(view.mode === "direct" ? ["Direct mode: main is the orchestrator: it runs on the profile's orchestrator tier (at a fresh start and with /orche mode direct [--profile NAME] [--effort LEVEL]; models.main only when no orchestrator tier is set), and its orche_spawn sub-workers on the worker tier."] : []),
   ].join("\n");
 }

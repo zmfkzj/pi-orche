@@ -69,6 +69,8 @@ export async function createHarness(options: {
   bashReview?: Record<string, unknown>;
   /** `mainCache` in the user config (main's prompt cache while a task runs: warming override, keepalive); omitted when unset. */
   mainCache?: unknown;
+  /** `mainCompaction` in the user config; omitted when unset. */
+  mainCompaction?: unknown;
   /** `direct` in the user config (lean tools, native read/edit in direct mode); omitted when unset. */
   direct?: Record<string, unknown>;
   /** `bashTimeout` in the user config (main's default bash timeout); omitted when unset. */
@@ -106,7 +108,7 @@ export async function createHarness(options: {
   installFakeClassifier(orche.runtime, classifier);
   if (options.writeUserConfig !== false) {
     const records = options.records === true ? {} : options.records === undefined || options.records === false ? { enabled: false } : options.records;
-    await writeFile(join(agentDir, "orche.config.json"), JSON.stringify({ routes: {}, default: { model: orche.route.model }, records, ...(options.taskContext ? { taskContext: options.taskContext } : {}), ...(options.single ? { single: options.single } : {}), ...(options.models ? { models: options.models } : {}), ...(options.profiles ? { profiles: options.profiles } : {}), ...(options.bashReview ? { bashReview: options.bashReview } : {}), ...(options.direct ? { direct: options.direct } : {}), ...(options.bashTimeout ? { bashTimeout: options.bashTimeout } : {}), ...(options.mainCache !== undefined ? { mainCache: options.mainCache } : {}), ...(options.mainMode === "unset" ? {} : { mainMode: options.mainMode ?? "single" }) }));
+    await writeFile(join(agentDir, "orche.config.json"), JSON.stringify({ routes: {}, default: { model: orche.route.model }, records, ...(options.taskContext ? { taskContext: options.taskContext } : {}), ...(options.single ? { single: options.single } : {}), ...(options.models ? { models: options.models } : {}), ...(options.profiles ? { profiles: options.profiles } : {}), ...(options.bashReview ? { bashReview: options.bashReview } : {}), ...(options.direct ? { direct: options.direct } : {}), ...(options.mainCompaction !== undefined ? { mainCompaction: options.mainCompaction } : {}), ...(options.bashTimeout ? { bashTimeout: options.bashTimeout } : {}), ...(options.mainCache !== undefined ? { mainCache: options.mainCache } : {}), ...(options.mainMode === "unset" ? {} : { mainMode: options.mainMode ?? "single" }) }));
   }
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, ...options.settings });
   const resourceLoader = new DefaultResourceLoader({

@@ -1,4 +1,4 @@
-# Lean `direct` mode and main's default bash timeout (2026-12-07)
+# Lean `direct` mode, main's default bash timeout, and main as the orchestrator (2026-12-07)
 
 `direct` mode is meant to be plain Pi plus orche's safety and hygiene. The 2026-12-06 A/B/C benchmark
 ([stage-eval-abc-2026-12-06.md](stage-eval-abc-2026-12-06.md), FreeHand in
@@ -58,10 +58,65 @@ request-local, once the tool images since the last pruning point exceed 8 images
 to the newest 4 / 4 MB; user attachments and the transcript are untouched, and a request with fewer images is unchanged. (Before, only
 worker sessions had this; a screenshot-heavy direct session carried every image on every request.) Main has no worker cache anchors.
 
+## Main as the orchestrator (2026-12-07, second step)
+
+In direct mode main does the work itself, so it is also the orchestrator (`orchestrator = main`). Three capabilities follow from that.
+
+### Context: the model manages it (`mainCompaction.direct`, default `"model"`)
+
+FreeHand (F in [stage-eval-freehand-2026-12-06.md](stage-eval-freehand-2026-12-06.md)) leaves context management to the model: it
+sees its context size after every turn and edits its own transcript. Direct applies part of that ([model-context.ts](../src/extension/model-context.ts)):
+
+- The limit stays `mainCompaction` (`usageRatio` of the current window, `maxTokens` cap), measured with Pi's own estimate. From 80% of
+  it on, `context_prune` is declared and each request ends with a request-local note (never persisted, so the cached prefix stays):
+  usage, the limit, and the largest earlier tool results with their entry ids. Above the limit the note asks to prune first. Nothing is
+  forced: no run is interrupted, no turn started, no summary written; below 80% of the limit the request has neither note nor tool.
+- `context_prune({ prune: [{ id, keep? }] })` replaces the content of earlier tool results with `[pruned by you with context_prune: <call>,
+  <size>; kept: <keep>]`. Only tool results (the bulk of a coding session, and the safe choice: every tool call keeps its result, the
+  user's and the model's own messages stay). The edits are queued and appended as Pi `context_edit` entries at the end of the turn
+  (`turn_end` boundary drafts, after Pi persisted it), so they apply from the next request; the raw transcript, UI and exports keep
+  the original, and a reload or resume keeps the edits (Pi's projection).
+- orche's ratio compaction never calls `ctx.compact()` in direct with `"model"` (`checkMainCompaction` reason `model`); the delegating
+  modes keep compacting through the API as before. `"api"` restores that for direct too; `mainCompaction.enabled: false` turns both off.
+  Pi's own auto-compaction (`settings.json` `compaction`) is separate: turn it off (`compaction.enabled: false`) so that it does not
+  summarize before the model prunes. Pi's overflow recovery is unchanged.
+
+### Model and effort: profiles (`--profile`, `--effort`)
+
+Direct takes the same profiles as single, with main in the orchestrator's place ([main-model.ts](../src/extension/main-model.ts)
+`applyDirectTier`): `profiles.<name>.orchestrator`, else `models.orchestrator` (routing.ts `profileTiers`; `null` drops the profile's
+own; `{ "model": "main" }` keeps main's model); the first candidate Pi can use (in its model list, with credentials, `extendedContext`)
+wins, the others are warnings. Thinking: `--effort` over the tier's level.
+
+| Where | What happens |
+|---|---|
+| fresh session in direct (startup, `/new`) | the session profile's orchestrator tier; `--model` / `--thinking` on the command line each keep theirs; `models.main` only when no orchestrator tier is set; resumed/reloaded/forked sessions keep their model |
+| `/orche mode direct [--profile NAME] [--effort LEVEL]` | saved with the session (`orche-mode` entry) and applied now; without `--profile` the default profile |
+| `/orche direct --profile NAME [--effort LEVEL] <PROMPT>` | this request runs on it; model and thinking go back when it ends (settle, abort, or no start), unless the user changed them meanwhile; `--effort` alone keeps the earlier behaviour (thinking only) |
+| switching to a delegating mode | main keeps what it runs on (single's orchestrator is the orche_task worker) |
+
+An effort-only change on the same model keeps the existing cache protection (cache-effort.ts): refused with a warning where the provider
+has no cache-preserving effort switch; a model change starts a new cache anyway, so its effort applies.
+
+### Sub-workers: `orche_spawn` in direct (`single.spawn`, default on)
+
+Main gets the orchestrator's `orche_spawn` with single's conditions ([workers.ts](../src/extension/workers.ts) `mainSpawnContext`):
+the same sub-worker runner, roles (implement, answer, verify, game-asset, video), owned-file write scopes and the after-the-fact conflict
+check, `single.maxSubWorkers` per call, at most 2 verification rounds per main run, Jev review of every sub-worker's Bash, capabilities
+(browser_fetch, CodeGraph, skills), and the active profile's routing: `profiles.<name>.worker` / `models.worker`, else main's current
+model and thinking (the orchestrator's); specialists on their routes, `images` for the image tool. One spawn context per main run; the
+run's end, Esc and the session's end cancel what it started. Main itself stays unrestricted: it edits, runs Bash and never has to
+delegate. Lean overhead: a compact schema (enums, one-line descriptions) and one sentence in the direct section; a faux first request
+is 8.5 KB with it (7.0 KB without, 13.7 KB with `direct.tools: "full"`). `single.spawn: false` removes it.
+
 ## Verification
 
 `test/extension/direct.test.ts` (settings, timeout fill/override/disable, real Pi sessions: default timeout hit and note, explicit
 override, delegating mode, Jev refusal before the timeout, Esc abort, spill of a defaulted call, image batching in main),
 `test/extension/mode.test.ts` (direct/single tool matrix, `full`, direct → one-shot single → saved single → reload → direct, external
 paths with Pi's native edit), `test/extension/extension.test.ts` (lean set, the `full`/`anchored` opt-out, and the first request of a faux session: 12.2 KB full vs 7.0 KB lean, system prompt + tool schemas),
-`test/extension/single-mode.test.ts` (direct rule snapshot). No new live benchmark was run for this change.
+`test/extension/single-mode.test.ts` (direct rule snapshot), `test/extension/direct-orchestrator.test.ts` (model-driven context in a real
+session: note, prune, persisted `context_edit`, smaller next request, reload, no `ctx.compact()`, `api` and single unchanged; profile and
+effort at startup, `/orche mode direct`, one-shot with restore, CLI precedence and cache protection; parallel writers, write scopes,
+profile worker tier, verification cap, `single.spawn: false`, Esc). The live re-measurement is
+[stage-eval-direct-lean-2026-12-07.md](stage-eval-direct-lean-2026-12-07.md).

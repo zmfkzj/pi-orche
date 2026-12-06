@@ -22,6 +22,14 @@ export function isMainMode(value: unknown): value is MainMode {
 export function isLegacyMainMode(value: unknown): value is (typeof LEGACY_MAIN_MODES)[number] | typeof LEGACY_STRONG_MODE {
   return typeof value === "string" && ((LEGACY_MAIN_MODES as readonly string[]).includes(value) || value === LEGACY_STRONG_MODE);
 }
+/** Main's own sub-workers in direct mode (`single.spawn`): the same tool as an orchestrator's (src/orchestrator/spawn.ts SPAWN_TOOL). */
+export const MAIN_SPAWN_TOOL = "orche_spawn";
+/** Model-driven context management (src/extension/model-context.ts): main prunes its own context instead of a compaction summary. */
+export const CONTEXT_TOOL = "context_prune";
+/** Tools only direct mode's main carries: delegating modes hand the work (and its splitting) to orche_task workers. */
+export const DIRECT_ONLY_TOOLS: readonly string[] = [MAIN_SPAWN_TOOL, CONTEXT_TOOL];
+/** Direct mode's split rule (orche_spawn), condensed from single's orchestrator rules: parallel only for independent substantial parts. */
+export const DIRECT_SPAWN_RULE = "orche_spawn runs sub-workers in parallel: use it only for two or more independent, substantial parts that write disjoint files (or a fresh verifier the user asked for); otherwise do the work yourself, and check what they changed.";
 /**
  * Tools that lean direct mode (`direct.tools: "lean"`, the default) keeps out of the request: the 2026-12-06 A/B/C benchmark
  * (docs/stage-eval-abc-2026-12-06.md, docs/direct-mode.md) found 0 calls to each in 24 direct runs while their schemas added about
@@ -30,11 +38,20 @@ export function isLegacyMainMode(value: unknown): value is (typeof LEGACY_MAIN_M
  */
 export const LEAN_DIRECT_OFF: readonly string[] = ["find", "ls", "ast_search", "ast_rewrite", "diagnostics"];
 export type DirectTools = "lean" | "full";
-/** Tools that are switched off (removed from the active set) in `mode`: single, ultra and mdsd delegate every change; direct runs
- *  no delegation and, lean (default), carries none of {@link LEAN_DIRECT_OFF}. */
-export function blockedTools(mode: MainMode, directTools: DirectTools = "lean"): readonly string[] {
-  if (mode !== "direct") return EDIT_TOOLS;
-  return directTools === "full" ? DELEGATION_TOOLS : [...DELEGATION_TOOLS, ...LEAN_DIRECT_OFF];
+/** Main's tool set beyond the mode: direct's `direct.tools`, whether direct offers orche_spawn (`single.spawn`), and whether it
+ *  manages its context through the model (`mainCompaction.strategy`, {@link CONTEXT_TOOL}). */
+export interface ToolSetOptions { directTools?: DirectTools; spawn?: boolean; modelContext?: boolean }
+/** Tools that are switched off (removed from the active set) in `mode`: single, ultra and mdsd delegate every change (and have no
+ *  orche_spawn or context_prune of their own); direct runs no delegation and, lean (default), carries none of {@link LEAN_DIRECT_OFF}. */
+export function blockedTools(mode: MainMode, options: DirectTools | ToolSetOptions = {}): readonly string[] {
+  const settings: ToolSetOptions = typeof options === "string" ? { directTools: options } : options;
+  if (mode !== "direct") return [...EDIT_TOOLS, ...DIRECT_ONLY_TOOLS];
+  return [
+    ...DELEGATION_TOOLS,
+    ...settings.directTools === "full" ? [] : LEAN_DIRECT_OFF,
+    ...settings.spawn ?? true ? [] : [MAIN_SPAWN_TOOL],
+    ...settings.modelContext ?? true ? [] : [CONTEXT_TOOL],
+  ];
 }
 
 /**
@@ -128,8 +145,11 @@ export function delegationRules(mode: MainMode, options: DelegationOptions = {})
   // Kept short on purpose (docs/direct-mode.md): direct is meant to stay close to plain Pi. The delegation tools are not in the
   // request, so only the one contract the tools themselves cannot carry is stated: main may change user-requested paths outside
   // the workspace (workers stay confined), without any new OS privilege.
-  if (mode === "direct")
-    return "orche mode: direct. You may edit user-requested paths outside the cwd, including absolute and ../ paths; workers' workspace confinement does not apply to you, and OS permissions and other policies still apply.";
+  if (mode === "direct") {
+    const base = "orche mode: direct. You may edit user-requested paths outside the cwd, including absolute and ../ paths; workers' workspace confinement does not apply to you, and OS permissions and other policies still apply.";
+    // orche_spawn (single.spawn, on by default): one condensed split rule instead of single's orchestrator rules (docs/direct-mode.md).
+    return options.spawn ?? true ? `${base} ${DIRECT_SPAWN_RULE}` : base;
+  }
   // ultra and mdsd always orchestrate (their stages and search rounds are orche_spawn calls); single follows single.spawn.
   const spawn = mode === "ultra" || mode === "mdsd" || (options.spawn ?? true);
   return [
@@ -173,6 +193,7 @@ export function guardToolCall(mode: MainMode, toolName: string, input: Record<st
     if (DELEGATION_TOOLS.includes(toolName)) return `${prefix} ${toolName} is disabled; make the change directly with your own tools.`;
     return undefined;
   }
+  if (DIRECT_ONLY_TOOLS.includes(toolName)) return `${prefix} ${toolName} belongs to direct mode; in this mode orche_task workers do the work (and split it) and the context is compacted for you.`;
   const delegate = "Do not retry it directly: delegate the change with the orche_task tool (a self-contained request for a new worker: goal, decisions so far, relevant files and findings, constraints, acceptance criteria; for a live worker that already holds the task, only what is new).";
   const shellAdvice = "Use read with offset/limit, grep, simple static Bash inspection commands, or delegate with orche_task. Supported tests and linters are trusted project checks that may create generated files and execute project configuration, not guaranteed read-only.";
   if (EDIT_TOOLS.includes(toolName)) return `${prefix} ${toolName} is disabled in this session. ${delegate}`;
@@ -260,7 +281,7 @@ export class MainModeState {
   private overrideProfile: string = DEFAULT_PROFILE;
   private readonly removed = new Set<string>();
   private recorded = "";
-  private directTools: DirectTools = "lean";
+  private toolSet: ToolSetOptions = {};
 
   /** `beforeApply` runs at the start of every {@link apply} with the effective mode (index.ts swaps main's read/edit there). */
   constructor(private readonly host: ModeHost, private readonly beforeApply?: (mode: MainMode) => void) {}
@@ -294,12 +315,12 @@ export class MainModeState {
    * The config's mode, its profile (a legacy `mainMode: "strong"`), and the profiles it defines (`default` always): a restored
    * legacy `strong` choice takes the profile `strong` only when it is one of them.
    */
-  setConfig(mode: MainMode | undefined, path?: string, options: { profile?: string; profiles?: readonly string[]; directTools?: DirectTools } = {}): void {
+  setConfig(mode: MainMode | undefined, path?: string, options: { profile?: string; profiles?: readonly string[] } & ToolSetOptions = {}): void {
     this.configured = mode;
     this.configPath = path;
     this.configuredProfile = options.profile;
     this.known = new Set([DEFAULT_PROFILE, ...options.profiles ?? []]);
-    this.directTools = options.directTools ?? "lean";
+    this.toolSet = { directTools: options.directTools ?? "lean", spawn: options.spawn ?? true, modelContext: options.modelContext ?? true };
   }
   /** The profile a legacy `strong` mode maps to: `strong` when the config defines it, else `default`. */
   legacyStrongProfile(): string {
@@ -348,7 +369,7 @@ export class MainModeState {
   /** Make the active tool set match the effective mode. */
   apply(): void {
     this.beforeApply?.(this.effective);
-    const blocked = new Set(blockedTools(this.effective, this.directTools));
+    const blocked = new Set(blockedTools(this.effective, this.toolSet));
     const registered = new Set(this.host.getAllTools().map(tool => tool.name));
     const active = this.host.getActiveTools();
     const next = active.filter(name => !blocked.has(name));

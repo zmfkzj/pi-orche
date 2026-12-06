@@ -40,7 +40,7 @@ describe("pi-orche as a Pi extension (real AgentSession, faux providers)", () =>
   it("lean direct (default) is plain Pi's read/bash/edit/write plus grep: Pi's own read and edit, no find/ls/ast/diagnostics schemas", async () => {
     const h = await harness({ mainSteps: [], orcheSteps: [], mainMode: "direct" });
     const active = h.session.getActiveToolNames();
-    expect([...active].sort()).toEqual(["bash", "edit", "grep", "read", "write"]);
+    expect([...active].sort()).toEqual(["bash", "edit", "grep", "orche_spawn", "read", "write"]);
     expect(h.session.getToolDefinition("read")?.description).not.toContain("LINE#TAG");
     expect(h.session.getToolDefinition("edit")?.description).not.toContain("LINE#TAG");
     expect(JSON.stringify(h.session.getToolDefinition("edit")?.parameters)).toContain("oldText");

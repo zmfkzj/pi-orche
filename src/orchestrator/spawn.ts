@@ -67,6 +67,21 @@ export function spawnParametersFor(maxSubWorkers: number) {
 }
 export const spawnParameters = spawnParametersFor(MAX_SUB_WORKERS);
 export type SpawnParameters = Static<typeof spawnParameters>;
+/**
+ * The compact orche_spawn parameters of main's own sub-workers in direct mode (docs/direct-mode.md): the same fields and checks,
+ * enums instead of unions and one-line descriptions, so that the schema adds little to every direct request.
+ */
+export function compactSpawnParametersFor(maxSubWorkers: number) {
+  return Type.Object({
+    reason: Type.Enum([...SPAWN_REASONS], { description: "parallelism (independent parts), isolation (a game-asset/video specialist), verification (fresh verifiers, role verify)." }),
+    workers: Type.Array(Type.Object({
+      name: Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$", description: "Short unique name." }),
+      role: Type.Enum([...SUB_WORKER_ROLES], { description: "implement writes its files; answer and verify are read-only." }),
+      request: Type.String({ minLength: 1, description: "Self-contained: goal, acceptance criteria, file references; the sub-worker sees nothing else." }),
+      files: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Owned files or dirs (dir/); required for writing roles." })),
+    }, { additionalProperties: false }), { minItems: 1, maxItems: maxSubWorkers }),
+  }, { additionalProperties: false });
+}
 /** orche_spawn of an ultra orchestrator: the ultra reasons, for a fix candidate `from` (an earlier candidate to start from), and for a candidates call `excluded` and `reference` (analyst-reported files left out of the candidates, or given to them as read-only context, with their grounds). */
 export function ultraSpawnParametersFor(maxSubWorkers: number) {
   return Type.Object({

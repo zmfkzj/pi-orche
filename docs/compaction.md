@@ -17,6 +17,10 @@ every extension's `session_before_compact` / `session_compact` hooks). Source: `
 { "mainCompaction": { "usageRatio": 0.8, "midRun": true } }
 ```
 
+In direct mode (`"direct": "model"`, the default) main never compacts through `ctx.compact()`: the model prunes its own earlier tool
+results with `context_prune` once it nears this limit ([direct-mode.md](direct-mode.md) "Context"). `"direct": "api"` keeps the
+compaction below for direct too; the delegating modes always use it.
+
 | value | meaning |
 |---|---|
 | omitted, `true` | on with the defaults (`usageRatio` 0.8, `midRun` true) |
