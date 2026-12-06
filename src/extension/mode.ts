@@ -22,9 +22,19 @@ export function isMainMode(value: unknown): value is MainMode {
 export function isLegacyMainMode(value: unknown): value is (typeof LEGACY_MAIN_MODES)[number] | typeof LEGACY_STRONG_MODE {
   return typeof value === "string" && ((LEGACY_MAIN_MODES as readonly string[]).includes(value) || value === LEGACY_STRONG_MODE);
 }
-/** Tools that are switched off (removed from the active set) in `mode`: single, ultra and mdsd delegate every change. */
-export function blockedTools(mode: MainMode): readonly string[] {
-  return mode === "direct" ? DELEGATION_TOOLS : EDIT_TOOLS;
+/**
+ * Tools that lean direct mode (`direct.tools: "lean"`, the default) keeps out of the request: the 2026-12-06 A/B/C benchmark
+ * (docs/stage-eval-abc-2026-12-06.md, docs/direct-mode.md) found 0 calls to each in 24 direct runs while their schemas added about
+ * 7 KB to every request. Only their schemas are switched off (the active set); no guard blocks them, so a user who activates one
+ * again (or sets `direct.tools: "full"`) can use it. Delegating modes and workers keep them.
+ */
+export const LEAN_DIRECT_OFF: readonly string[] = ["find", "ls", "ast_search", "ast_rewrite", "diagnostics"];
+export type DirectTools = "lean" | "full";
+/** Tools that are switched off (removed from the active set) in `mode`: single, ultra and mdsd delegate every change; direct runs
+ *  no delegation and, lean (default), carries none of {@link LEAN_DIRECT_OFF}. */
+export function blockedTools(mode: MainMode, directTools: DirectTools = "lean"): readonly string[] {
+  if (mode !== "direct") return EDIT_TOOLS;
+  return directTools === "full" ? DELEGATION_TOOLS : [...DELEGATION_TOOLS, ...LEAN_DIRECT_OFF];
 }
 
 /**
@@ -115,8 +125,11 @@ const profileSentence = (profile: string | undefined) => profile && profile !== 
   : "";
 /** Stable per effective mode and config: never include session state or a worker roster here. */
 export function delegationRules(mode: MainMode, options: DelegationOptions = {}): string {
+  // Kept short on purpose (docs/direct-mode.md): direct is meant to stay close to plain Pi. The delegation tools are not in the
+  // request, so only the one contract the tools themselves cannot carry is stated: main may change user-requested paths outside
+  // the workspace (workers stay confined), without any new OS privilege.
   if (mode === "direct")
-    return "orche mode: direct. Delegation tools are disabled; make changes directly with your own tools. You may edit user-requested paths outside the cwd/workspace, including absolute paths and ../ paths. Delegated workers' workspace confinement does not restrict this main direct session; their scope remains unchanged. Existing OS permissions and other policies still apply; direct mode does not grant elevated OS privileges or bypass those restrictions.";
+    return "orche mode: direct. You may edit user-requested paths outside the cwd, including absolute and ../ paths; workers' workspace confinement does not apply to you, and OS permissions and other policies still apply.";
   // ultra and mdsd always orchestrate (their stages and search rounds are orche_spawn calls); single follows single.spawn.
   const spawn = mode === "ultra" || mode === "mdsd" || (options.spawn ?? true);
   return [
@@ -247,8 +260,10 @@ export class MainModeState {
   private overrideProfile: string = DEFAULT_PROFILE;
   private readonly removed = new Set<string>();
   private recorded = "";
+  private directTools: DirectTools = "lean";
 
-  constructor(private readonly host: ModeHost) {}
+  /** `beforeApply` runs at the start of every {@link apply} with the effective mode (index.ts swaps main's read/edit there). */
+  constructor(private readonly host: ModeHost, private readonly beforeApply?: (mode: MainMode) => void) {}
 
   /** The mode the guard enforces right now. */
   get effective(): MainMode {
@@ -279,11 +294,12 @@ export class MainModeState {
    * The config's mode, its profile (a legacy `mainMode: "strong"`), and the profiles it defines (`default` always): a restored
    * legacy `strong` choice takes the profile `strong` only when it is one of them.
    */
-  setConfig(mode: MainMode | undefined, path?: string, options: { profile?: string; profiles?: readonly string[] } = {}): void {
+  setConfig(mode: MainMode | undefined, path?: string, options: { profile?: string; profiles?: readonly string[]; directTools?: DirectTools } = {}): void {
     this.configured = mode;
     this.configPath = path;
     this.configuredProfile = options.profile;
     this.known = new Set([DEFAULT_PROFILE, ...options.profiles ?? []]);
+    this.directTools = options.directTools ?? "lean";
   }
   /** The profile a legacy `strong` mode maps to: `strong` when the config defines it, else `default`. */
   legacyStrongProfile(): string {
@@ -331,7 +347,8 @@ export class MainModeState {
   }
   /** Make the active tool set match the effective mode. */
   apply(): void {
-    const blocked = new Set(blockedTools(this.effective));
+    this.beforeApply?.(this.effective);
+    const blocked = new Set(blockedTools(this.effective, this.directTools));
     const registered = new Set(this.host.getAllTools().map(tool => tool.name));
     const active = this.host.getActiveTools();
     const next = active.filter(name => !blocked.has(name));

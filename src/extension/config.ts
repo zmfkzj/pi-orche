@@ -13,6 +13,7 @@ import { DEFAULT_THINKING_POLICY, resolveThinkingPolicy, type ThinkingPolicySett
 import { DEFAULT_OUTPUT_CAP, type OutputCapSettings } from "../pi/output-cap.js";
 import { MAX_SUB_WORKERS, SUB_WORKER_CAP_MAX, SUB_WORKER_CAP_MIN } from "../orchestrator/instructions.js";
 import { BASH_REVIEW_TIMEOUT_RANGE, DEFAULT_BASH_REVIEW, type BashReviewSettings } from "./bash-review.js";
+import { DEFAULT_BASH_TIMEOUT, DEFAULT_DIRECT, parseBashTimeoutConfig, parseDirectConfig, type BashTimeoutSettings, type DirectSettings } from "./direct.js";
 
 export const CONFIG_FILE = "orche.config.json";
 
@@ -47,6 +48,10 @@ export interface DiscoveredConfig {
   writeRoots: string[];
   /** `bashReview` of the selected file with defaults applied (on, Jev `typesafe/jev-latest`, 15 s; src/extension/bash-review.ts). */
   bashReview: BashReviewSettings;
+  /** `direct` of the selected file with defaults applied (lean tools, Pi's native read/edit; src/extension/direct.ts). */
+  direct?: DirectSettings;
+  /** `bashTimeout` of the selected file with defaults applied (on, 120 s for main-session bash calls without a timeout). */
+  bashTimeout?: BashTimeoutSettings;
   /** `mdsd` of the selected file (the MDSD search policy's bounds, src/orchestrator/mdsd-config.ts); absent: DEFAULT_MDSD. */
   mdsd?: MdsdSettings;
   /** `workerCompaction` of the selected file (src/pi/compaction-policy.ts, docs/compaction.md); absent: DEFAULT_WORKER_COMPACTION (stable 50%, basic essentials, sub-workers off). */
@@ -387,10 +392,10 @@ export function parseBashReviewConfig(value: unknown): BashReviewSettings {
 
 /**
  * Load one orche config file: the route settings (validated by `parseRouteConfig`) plus the extension-only
- * `concurrentSessions`, `records`, `taskContext`, `contextWarning`, `mainCompaction`, `mainCache`, `single`, `thinkingPolicy`, `writeRoots`, `bashReview`, `mdsd` and `workerCompaction` settings, validated here and removed before the route parser sees the file.
+ * `concurrentSessions`, `records`, `taskContext`, `contextWarning`, `mainCompaction`, `mainCache`, `single`, `thinkingPolicy`, `writeRoots`, `bashReview`, `direct`, `bashTimeout`, `mdsd` and `workerCompaction` settings, validated here and removed before the route parser sees the file.
  * `warnings` lists settings that were ignored (removed `single` keys, keys of the removed coordinator); the file still loads.
  */
-export async function loadOrcheConfigFile(path: string): Promise<{ routes: RouteConfig; concurrentSessions: ConcurrentSessionsSettings; records: RecordsSettings; taskContext: TaskContextSettings; contextWarning: ContextWarningSettings; mainCompaction: MainCompactionSettings; mainCache: MainCacheSettings; single: SingleSettings; thinkingPolicy: ThinkingPolicySettings; claudeNative: boolean; outputCap: OutputCapSettings; writeRoots: string[]; bashReview: BashReviewSettings; mdsd?: MdsdSettings; workerCompaction?: WorkerCompactionSettings; warnings: string[] }> {
+export async function loadOrcheConfigFile(path: string): Promise<{ routes: RouteConfig; concurrentSessions: ConcurrentSessionsSettings; records: RecordsSettings; taskContext: TaskContextSettings; contextWarning: ContextWarningSettings; mainCompaction: MainCompactionSettings; mainCache: MainCacheSettings; single: SingleSettings; thinkingPolicy: ThinkingPolicySettings; claudeNative: boolean; outputCap: OutputCapSettings; writeRoots: string[]; bashReview: BashReviewSettings; direct: DirectSettings; bashTimeout: BashTimeoutSettings; mdsd?: MdsdSettings; workerCompaction?: WorkerCompactionSettings; warnings: string[] }> {
   let value: unknown;
   try { value = JSON.parse(await readFile(path, "utf8")); }
   catch (error) { throw new RouteConfigError(`Cannot load route config ${path}: ${error instanceof Error ? error.message : String(error)}`); }
@@ -407,11 +412,13 @@ export async function loadOrcheConfigFile(path: string): Promise<{ routes: Route
   let outputCap: OutputCapSettings = { ...DEFAULT_OUTPUT_CAP };
   let writeRoots: string[] = [];
   let bashReview: BashReviewSettings = { ...DEFAULT_BASH_REVIEW };
+  let direct: DirectSettings = { ...DEFAULT_DIRECT };
+  let bashTimeout: BashTimeoutSettings = { ...DEFAULT_BASH_TIMEOUT };
   let mdsd: MdsdSettings | undefined;
   let workerCompaction: WorkerCompactionSettings | undefined;
   const warnings: string[] = [];
   if (value && typeof value === "object" && !Array.isArray(value)) {
-    const { concurrentSessions, records: recordsValue, taskContext: taskContextValue, contextWarning: contextWarningValue, mainCompaction: mainCompactionValue, mainCache: mainCacheValue, single: singleValue, thinkingPolicy: thinkingPolicyValue, claudeNative: claudeNativeValue, outputCap: outputCapValue, writeRoots: writeRootsValue, bashReview: bashReviewValue, mdsd: mdsdValue, workerCompaction: workerCompactionValue, ...rest } = value as Record<string, unknown>;
+    const { concurrentSessions, records: recordsValue, taskContext: taskContextValue, contextWarning: contextWarningValue, mainCompaction: mainCompactionValue, mainCache: mainCacheValue, single: singleValue, thinkingPolicy: thinkingPolicyValue, claudeNative: claudeNativeValue, outputCap: outputCapValue, writeRoots: writeRootsValue, bashReview: bashReviewValue, direct: directValue, bashTimeout: bashTimeoutValue, mdsd: mdsdValue, workerCompaction: workerCompactionValue, ...rest } = value as Record<string, unknown>;
     if (Object.hasOwn(value, "concurrentSessions")) concurrent = parseConcurrentSessionsConfig(concurrentSessions);
     if (Object.hasOwn(value, "records")) records = parseRecordsConfig(recordsValue);
     if (Object.hasOwn(value, "taskContext")) taskContext = parseTaskContextConfig(taskContextValue);
@@ -431,6 +438,8 @@ export async function loadOrcheConfigFile(path: string): Promise<{ routes: Route
     if (Object.hasOwn(value, "outputCap")) outputCap = parseOutputCapConfig(outputCapValue);
     if (Object.hasOwn(value, "writeRoots")) writeRoots = parseWriteRootsConfig(writeRootsValue);
     if (Object.hasOwn(value, "bashReview")) bashReview = parseBashReviewConfig(bashReviewValue);
+    if (Object.hasOwn(value, "direct")) direct = parseDirectConfig(directValue);
+    if (Object.hasOwn(value, "bashTimeout")) bashTimeout = parseBashTimeoutConfig(bashTimeoutValue);
     if (Object.hasOwn(value, "mdsd")) mdsd = parseMdsdConfig(mdsdValue);
     if (Object.hasOwn(value, "workerCompaction")) {
       try { workerCompaction = parseWorkerCompaction(workerCompactionValue); } catch (error) { throw new RouteConfigError(error instanceof Error ? error.message : String(error)); }
@@ -439,7 +448,7 @@ export async function loadOrcheConfigFile(path: string): Promise<{ routes: Route
   }
   const parsed = parseRouteConfig(routeValue, warnings);
   const routes = parsed.workerExtensions ? { ...parsed, workerExtensions: await resolveWorkerExtensions(dirname(path), parsed.workerExtensions) } : parsed;
-  return { routes, concurrentSessions: resolveConcurrentSessions(concurrent), records: resolveRecordsSettings(records), taskContext, contextWarning, mainCompaction, mainCache, single, thinkingPolicy, claudeNative, outputCap, writeRoots, bashReview, ...(mdsd ? { mdsd } : {}), ...(workerCompaction ? { workerCompaction } : {}), warnings: warnings.map(warning => `${warning} (${path})`) };
+  return { routes, concurrentSessions: resolveConcurrentSessions(concurrent), records: resolveRecordsSettings(records), taskContext, contextWarning, mainCompaction, mainCache, single, thinkingPolicy, claudeNative, outputCap, writeRoots, bashReview, direct, bashTimeout, ...(mdsd ? { mdsd } : {}), ...(workerCompaction ? { workerCompaction } : {}), warnings: warnings.map(warning => `${warning} (${path})`) };
 }
 
 /**

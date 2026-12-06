@@ -21,11 +21,15 @@ async function harness(...args: Parameters<typeof createHarness>): Promise<Harne
   return created;
 }
 const MUTATORS = ["edit", "write", "ast_rewrite"];
+/** What lean direct mode (the default) keeps on: plain Pi's four tools plus grep (mode.ts LEAN_DIRECT_OFF). */
+const DIRECT_EDITORS = ["edit", "write"];
+const LEAN_OFF = ["find", "ls", "ast_search", "ast_rewrite", "diagnostics"];
+const INSPECTION = ["read", "grep", "find", "ls", "ast_search", "diagnostics", "bash"];
 const toolResults = (h: Harness) => h.session.messages.filter(message => message.role === "toolResult");
 const lastResult = (h: Harness) => JSON.stringify(toolResults(h).at(-1));
 const notes = (h: Harness) => h.notifications.map(note => note.message);
 const systemOf = (context: { messages: { role: string }[] }) => JSON.stringify(context.messages.find(message => message.role === "system"));
-const EXTERNAL_PERMISSION = "You may edit user-requested paths outside the cwd/workspace";
+const EXTERNAL_PERMISSION = "You may edit user-requested paths outside the cwd";
 
 describe("mainMode: tool sets", () => {
   it("defaults to single: delegation and inspection are on, mutators are off", async () => {
@@ -43,11 +47,46 @@ describe("mainMode: tool sets", () => {
   it.each(["single", "direct"] as const)("%s applies the complete tool matrix", async mainMode => {
     const h = await harness({ mainSteps: [], orcheSteps: [], mainMode });
     const active = h.session.getActiveToolNames();
-    for (const name of MUTATORS) expect(active.includes(name)).toBe(mainMode === "direct");
+    for (const name of DIRECT_EDITORS) expect(active.includes(name)).toBe(mainMode === "direct");
+    expect(active.includes("ast_rewrite")).toBe(false);
     expect(active.includes("orche_run")).toBe(false);
     expect(h.session.getToolDefinition("orche_run")).toBeUndefined();
     expect(active.includes("orche_task")).toBe(mainMode === "single");
-    expect(active).toEqual(expect.arrayContaining(["read", "grep", "find", "ls", "ast_search", "diagnostics", "bash"]));
+    if (mainMode === "single") expect(active).toEqual(expect.arrayContaining(INSPECTION));
+    else {
+      expect([...active].sort()).toEqual(["bash", "edit", "grep", "read", "write"]);
+      for (const name of LEAN_OFF) expect(active).not.toContain(name);
+    }
+  });
+
+  it("direct with direct.tools full keeps find/ls/ast/diagnostics active as before", async () => {
+    const h = await harness({ mainSteps: [], orcheSteps: [], mainMode: "direct", direct: { tools: "full" } });
+    const active = h.session.getActiveToolNames();
+    expect(active).toEqual(expect.arrayContaining([...MUTATORS, ...INSPECTION]));
+    expect(active).not.toContain("orche_task");
+  });
+
+  it("lean direct -> one-shot single -> direct -> saved single -> reload restores exactly the tools it removed", async () => {
+    const h = await harness({ mainSteps: [], orcheSteps: answerScript("MUST_NOT_RUN"), mainMode: "direct" });
+    const lean = h.session.getActiveToolNames();
+    for (const name of LEAN_OFF) expect(lean).not.toContain(name);
+    const during: string[][] = [];
+    h.main.faux.setResponses([() => { during.push(h.session.getActiveToolNames()); return reply("ok"); }]);
+    await h.session.prompt("/orche single look at greeting.txt");
+    expect(during[0]).toEqual(expect.arrayContaining([...INSPECTION, "orche_task"]));
+    for (const name of MUTATORS) expect(during[0]).not.toContain(name);
+    expect(h.session.getToolDefinition("read")?.description).not.toContain("LINE#TAG");
+    expect([...h.session.getActiveToolNames()].sort()).toEqual([...lean].sort());
+    await h.session.prompt("/orche mode single");
+    expect(h.session.getActiveToolNames()).toEqual(expect.arrayContaining([...INSPECTION, "orche_task"]));
+    expect(h.session.getToolDefinition("read")?.description).toContain("LINE#TAG");
+    await h.session.reload();
+    expect(h.session.getActiveToolNames()).toEqual(expect.arrayContaining([...INSPECTION, "orche_task"]));
+    await h.session.prompt("/orche mode direct");
+    await h.session.reload();
+    expect([...h.session.getActiveToolNames()].sort()).toEqual(["bash", "edit", "grep", "read", "write"]);
+    expect(h.session.getToolDefinition("read")?.description).not.toContain("LINE#TAG");
+    expect(h.orche.faux.state.callCount).toBe(0);
   });
 
   it("injects mode-dependent delegation rules into the system prompt", async () => {
@@ -74,7 +113,7 @@ describe("mainMode: tool sets", () => {
 describe("mainMode: external paths", () => {
   it("authorizes only the main direct session, without granting OS privileges or changing worker scope", () => {
     const rules = delegationRules("direct");
-    for (const text of [EXTERNAL_PERMISSION, "absolute paths and ../ paths", "Delegated workers' workspace confinement does not restrict this main direct session", "their scope remains unchanged", "Existing OS permissions and other policies still apply", "does not grant elevated OS privileges or bypass those restrictions"])
+    for (const text of [EXTERNAL_PERMISSION, "including absolute and ../ paths", "workers' workspace confinement does not apply to you", "OS permissions and other policies still apply"])
       expect(rules).toContain(text);
     for (const mode of ["single"] as const) {
       expect(delegationRules(mode)).not.toContain(EXTERNAL_PERMISSION);
@@ -107,10 +146,10 @@ describe("mainMode: external paths", () => {
       context => { system = systemOf(context); return tool("write", { path, content: "written\n" }); },
       tool("read", { path }),
       context => {
+        // Lean direct uses Pi's own read/edit (direct.readEdit native): an exact-text edit, no anchors.
         const result = context.messages.findLast(message => message.role === "toolResult");
-        const at = JSON.stringify(result).match(/1#[0-9a-f]{4}/)?.[0];
-        if (!at) throw new Error("external read did not return an anchor");
-        return tool("edit", { path, edits: [{ op: "replace", at, text: "edited" }] });
+        if (!JSON.stringify(result).includes("written")) throw new Error("external read did not return the file");
+        return tool("edit", { path, edits: [{ oldText: "written", newText: "edited" }] });
       },
       reply("edited externally"),
     ]);
@@ -328,7 +367,7 @@ describe("/orche mode", () => {
 
     await h.session.prompt("/orche mode direct");
     expect(notes(h).at(-1)).toBe("orche mode: direct (saved in this session)");
-    expect(h.session.getActiveToolNames()).toEqual(expect.arrayContaining(MUTATORS));
+    expect(h.session.getActiveToolNames()).toEqual(expect.arrayContaining(DIRECT_EDITORS));
     expect(h.session.getActiveToolNames()).not.toContain("orche_task");
     await h.session.prompt("/orche mode");
     expect(notes(h).at(-1)).toBe("orche mode: direct (set with /orche mode in this session)");
@@ -371,7 +410,7 @@ describe("/orche direct is a one-turn override", () => {
       mainMode: "single",
     });
     await h.session.prompt("/orche direct create direct.txt");
-    expect(duringTurn).toEqual(expect.arrayContaining(MUTATORS));
+    expect(duringTurn).toEqual(expect.arrayContaining(DIRECT_EDITORS));
     expect(duringTurn).not.toContain("orche_task");
     expect(await readFile(join(h.cwd, "direct.txt"), "utf8")).toBe("direct edit");
     expect(h.orche.faux.state.callCount).toBe(0);

@@ -5,16 +5,17 @@ import { fauxAssistantMessage as reply } from "@earendil-works/pi-ai";
 import { delegationRules } from "../../src/extension/mode.js";
 import { createHarness, tool } from "./harness.js";
 
-// Literal output captured from git HEAD (188eb4ec4fdf1d773989e5987423c727a5d8a3f9) before this change.
-// Do not derive these snapshots from the implementation under test.
+// Literal snapshot of the lean direct rule (2026-12-07, docs/direct-mode.md): direct mode's whole orche-delegation section.
+// Do not derive these snapshots from the implementation under test; a change here changes every direct request's prompt.
 const PRE_CHANGE_RULES = {
-  direct: "orche mode: direct. Delegation tools are disabled; make changes directly with your own tools. You may edit user-requested paths outside the cwd/workspace, including absolute paths and ../ paths. Delegated workers' workspace confinement does not restrict this main direct session; their scope remains unchanged. Existing OS permissions and other policies still apply; direct mode does not grant elevated OS privileges or bypass those restrictions.",
+  direct: "orche mode: direct. You may edit user-requested paths outside the cwd, including absolute and ../ paths; workers' workspace confinement does not apply to you, and OS permissions and other policies still apply.",
 } as const;
 
 
 describe("single mode does the work", () => {
-  it.each(["direct"] as const)("keeps %s rules byte-identical to pre-change HEAD", mode => {
+  it.each(["direct"] as const)("keeps %s rules byte-identical to the lean snapshot", mode => {
     expect(delegationRules(mode)).toBe(PRE_CHANGE_RULES[mode]);
+    expect(delegationRules(mode).length).toBeLessThan(260);
   });
 
   it("requires requirements refinement and one end-to-end assignment without stopping for a mode switch", () => {

@@ -51,7 +51,7 @@ assignment 정리가 꺼져 있거나 compaction을 사용하지 않는 worker�
 ## 범위와 한계
 
 - 이 방어는 **누적 도구 이미지** 문제를 해결한다. 최신 이미지 하나가 지나치게 크거나 사용자 첨부·도구 스키마·텍스트만으로 요청이 커진 경우에는 별도 축소가 필요하다.
-- main/direct Pi 세션에는 이 worker factory hook이 적용되지 않는다.
+- main Pi 세션(direct 포함)은 2026-12-07부터 같은 배치 정리(`projectImageContext`, 같은 한도)를 자기 `context` hook에서 적용한다([direct-mode.md](direct-mode.md)). main에는 worker의 cache anchor가 없다.
 - 오래된 이미지가 모델 입력에서 빠지며 prefix cache hit도 줄어들 수 있다. 원본 기록을 보존하고 최신 관측·텍스트 근거를 유지하는 대가로 요청 크기를 제한한다. 배치 정리는 이 손실을 정리 시점에만 생기게 하지만, 정리 직후에는 최소 4장만 남아 시각 문맥이 rolling보다 적다.
 - 자동 provider 재시도, 도구 재실행, GUI 세션 재생성은 추가하지 않았다.
 

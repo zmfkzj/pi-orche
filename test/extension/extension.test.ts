@@ -24,8 +24,8 @@ interface Posted { content: unknown; display: boolean; details?: unknown }
 const resultMessages = (h: Harness): Posted[] => h.session.messages.flatMap(message => message.role === "custom" && message.customType === RESULT_MESSAGE_TYPE ? [message] : []);
 
 describe("pi-orche as a Pi extension (real AgentSession, faux providers)", () => {
-  it("exposes exactly one read and one edit, both ours, plus the search/ast/diagnostics tools", async () => {
-    const h = await harness({ mainSteps: [], orcheSteps: [], mainMode: "direct" });
+  it("direct with direct: { tools: full, readEdit: anchored } exposes exactly one read and one edit, both ours, plus the search/ast/diagnostics tools", async () => {
+    const h = await harness({ mainSteps: [], orcheSteps: [], mainMode: "direct", direct: { tools: "full", readEdit: "anchored" } });
     const active = h.session.getActiveToolNames();
     expect(active.filter(name => name === "read")).toHaveLength(1);
     expect(active.filter(name => name === "edit")).toHaveLength(1);
@@ -35,6 +35,26 @@ describe("pi-orche as a Pi extension (real AgentSession, faux providers)", () =>
     expect(active).not.toContain("orche_run");
     expect(active).not.toContain("orche_task");
     expect(new Set(active).size).toBe(active.length);
+  });
+
+  it("lean direct (default) is plain Pi's read/bash/edit/write plus grep: Pi's own read and edit, no find/ls/ast/diagnostics schemas", async () => {
+    const h = await harness({ mainSteps: [], orcheSteps: [], mainMode: "direct" });
+    const active = h.session.getActiveToolNames();
+    expect([...active].sort()).toEqual(["bash", "edit", "grep", "read", "write"]);
+    expect(h.session.getToolDefinition("read")?.description).not.toContain("LINE#TAG");
+    expect(h.session.getToolDefinition("edit")?.description).not.toContain("LINE#TAG");
+    expect(JSON.stringify(h.session.getToolDefinition("edit")?.parameters)).toContain("oldText");
+  });
+
+  it("lean direct's first request is several KB smaller than the full direct tool set (schemas and system prompt)", async () => {
+    const sizes: number[] = [];
+    const measure = (context: { systemPrompt?: string; messages: unknown[]; tools?: unknown[] }) => { sizes.push(JSON.stringify({ system: context.systemPrompt, messages: context.messages, tools: context.tools }).length); return reply("ok"); };
+    const full = await harness({ mainSteps: [measure as never], orcheSteps: [], mainMode: "direct", direct: { tools: "full", readEdit: "anchored" } });
+    await full.session.prompt("hello");
+    const lean = await harness({ mainSteps: [measure as never], orcheSteps: [], mainMode: "direct" });
+    await lean.session.prompt("hello");
+    expect(sizes).toHaveLength(2);
+    expect(sizes[0]! - sizes[1]!).toBeGreaterThan(5_000);
   });
 
   it("long tool output from the main session is spilled to an artifact", async () => {

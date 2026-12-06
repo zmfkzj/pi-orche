@@ -2,7 +2,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { access } from "node:fs/promises";
 import { join } from "node:path";
 
-import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type InputEvent, type Skill, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createEditToolDefinition, createReadToolDefinition, getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type InputEvent, type Skill, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createOrcheTools } from "../tools/index.js";
 import { spillToolResult } from "../tools/spill.js";
 import { OrcheController, type OrcheControllerOptions } from "./controller.js";
@@ -13,6 +13,8 @@ import { DEFAULT_MAIN_COMPACTION, MainCompaction, type MainCompactionSettings } 
 import { defaultMainCache, keepalivePlan, warmingOverride, type MainCacheSettings } from "./main-cache.js";
 import { CONFIG_FILE, DEFAULT_SINGLE, loadOrcheConfigFile } from "./config.js";
 import { DEFAULT_BASH_REVIEW, guardBashReview, registryAccess, type BashReviewSettings } from "./bash-review.js";
+import { applyDefaultBashTimeout, DEFAULT_BASH_TIMEOUT, DEFAULT_DIRECT, defaultTimeoutNote, isBashTimeout, type BashTimeoutSettings, type DirectReadEdit, type DirectSettings } from "./direct.js";
+import { IMAGE_CONTEXT_LIMITS, projectImageContext } from "../pi/image-context.js";
 import { orcheTaskParameters, WORKER_CAPABILITY_CHANNEL, WorkerPool, type GoneWorker, type WorkerCapabilityAnswer } from "./workers.js";
 import { Type } from "typebox";
 import { JOB_ENTRY_TYPE, jobResultContent, TASK_RESULT_TYPE, TaskJobs, WORKER_ENTRY_TYPE, type AttachOptions, type DetachReason, type Job, type JobEntry, type JobToolResult, type QueueArgs, type QueuedTask, type QueueEvent } from "./jobs.js";
@@ -41,18 +43,20 @@ import { SUMMARY_BUDGET_PROFILES, type SummaryBudgetProfile } from "../pi/summar
 export const RESULT_MESSAGE_TYPE = "orche-result";
 /** Pi built-ins that stay Pi's own but are switched on next to our tools. */
 const ACTIVATE_BUILTINS = ["grep", "find", "ls"];
+/** Main's tools that direct mode with `direct.readEdit: "native"` takes from Pi instead of orche (direct.ts). */
+const NATIVE_READ_EDIT = ["read", "edit"] as const;
 
 /**
  * `mainMode` of the config file the routes come from (trusted project file, else user file), read through `loadOrcheConfigFile`: it knows the
  * extension-only keys (`concurrentSessions`, `records`) that the plain route parser behind `discoverMainMode` (mode.ts) rejects as unknown, which
  * made a config with `records` look invalid at session start and drop its `mainMode`.
  */
-async function discoverConfiguredMainMode(options: { cwd: string; agentDir: string; projectTrusted: boolean }): Promise<MainModeLookup & { contextWarning?: ContextWarningSettings; mainCompaction?: MainCompactionSettings; mainCache?: MainCacheSettings; spawn?: boolean; advisor?: boolean; bashReview?: BashReviewSettings; warnings?: string[]; models?: ModelTiers; profiles?: Record<string, ModelProfile> }> {
+async function discoverConfiguredMainMode(options: { cwd: string; agentDir: string; projectTrusted: boolean }): Promise<MainModeLookup & { contextWarning?: ContextWarningSettings; mainCompaction?: MainCompactionSettings; mainCache?: MainCacheSettings; spawn?: boolean; advisor?: boolean; bashReview?: BashReviewSettings; direct?: DirectSettings; bashTimeout?: BashTimeoutSettings; warnings?: string[]; models?: ModelTiers; profiles?: Record<string, ModelProfile> }> {
   const candidates = [...(options.projectTrusted ? [join(options.cwd, ".pi", CONFIG_FILE)] : []), join(options.agentDir, CONFIG_FILE)];
   for (const path of candidates) {
     try { await access(path); } catch { continue; }
     try {
-      const { routes, contextWarning, mainCompaction, mainCache, single, bashReview, warnings } = await loadOrcheConfigFile(path);
+      const { routes, contextWarning, mainCompaction, mainCache, single, bashReview, direct, bashTimeout, warnings } = await loadOrcheConfigFile(path);
       // The tiers with the top-level extendedContext filled in where a tier leaves it out, as routes resolve it (routing.ts);
       // not for `{ "model": "main" }`, which keeps main's own context window. The same for every profile's tiers.
       const filled = <T extends TierSettings | null | undefined>(route: T): T => {
@@ -62,7 +66,7 @@ async function discoverConfiguredMainMode(options: { cwd: string; agentDir: stri
       };
       const models = routes.models ? Object.fromEntries(Object.entries(routes.models).map(([tier, route]) => [tier, filled(route)])) as ModelTiers : undefined;
       const profiles = routes.profiles ? Object.assign(Object.create(null), Object.fromEntries(Object.entries(routes.profiles).map(([name, profile]) => [name, Object.fromEntries(Object.entries(profile).map(([key, value]) => [key, key === "routes" || key === "legacy" ? value : filled(value as TierSettings | null)]))]))) as Record<string, ModelProfile> : undefined;
-      return { ...(routes.mainMode ? { mode: routes.mainMode } : {}), ...(routes.legacyMainMode ? { legacyMode: routes.legacyMainMode } : {}), path, contextWarning, mainCompaction, mainCache, spawn: single.spawn, advisor: single.advisor, bashReview, ...(warnings.length ? { warnings } : {}), ...(models ? { models } : {}), ...(profiles ? { profiles } : {}) };
+      return { ...(routes.mainMode ? { mode: routes.mainMode } : {}), ...(routes.legacyMainMode ? { legacyMode: routes.legacyMainMode } : {}), path, contextWarning, mainCompaction, mainCache, spawn: single.spawn, advisor: single.advisor, bashReview, direct, bashTimeout, ...(warnings.length ? { warnings } : {}), ...(models ? { models } : {}), ...(profiles ? { profiles } : {}) };
     } catch (error) {
       return { path, error: error instanceof Error ? error.message : String(error) };
     }
@@ -562,7 +566,7 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       id: ctx.sessionManager.getSessionId() || undefined,
       dir: ctx.sessionManager.getSessionDir() || undefined,
     });
-    const state = new MainModeState(pi);
+    const state = new MainModeState(pi, mode => syncReadEdit(mode));
     let warningSettings: ContextWarningSettings = { ...DEFAULT_CONTEXT_WARNING, thresholds: [...DEFAULT_CONTEXT_WARNING.thresholds] };
     let warningState: ContextWarningState = { warnedLevel: 0 };
     /** `mainCompaction` of the config file read at session start (defaults without a valid file): main's ratio compaction (main-compaction.ts). */
@@ -574,6 +578,10 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
     let spawn: boolean = DEFAULT_SINGLE.spawn;
     /** `bashReview` of the config file read at session start (defaults without a valid file): main's Bash safety review (bash-review.ts). */
     let bashReview: BashReviewSettings = { ...DEFAULT_BASH_REVIEW };
+    /** `direct` of the config file read at session start (defaults without a valid file): lean tools and Pi's read/edit in direct mode. */
+    let directSettings: DirectSettings = { ...DEFAULT_DIRECT };
+    /** `bashTimeout` of the config file read at session start: the default timeout of main's bash calls that give none (direct.ts). */
+    let bashTimeoutSettings: BashTimeoutSettings = { ...DEFAULT_BASH_TIMEOUT };
     /** `models.main` at the last session start: what the config set and what was applied (for /orche models). */
     let mainModel: ModelTiersView["atStart"] = {};
     /** The config's model tiers and profiles at the last session start: the selected profile's orchestrator tier decides main's hand-off
@@ -669,7 +677,8 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       return delegationRules(mode, { spawn, profile, orchestratorModel: !!head && !inheritsMain(head.tier), orchestratorThinking: !!tierThinking(head?.tier), orchestratorThinkingMain: inheritsMainThinking(head?.tier), ...(head ? { orchestratorKey: head.key } : {}) });
     };
 
-    // (1) Our tools replace Pi's read/edit by name; they are bound to the cwd of the call, not of the process.
+    // (1) Our tools replace Pi's read/edit by name; they are bound to the cwd of the call, not of the process. Direct mode with
+    // `direct.readEdit: "native"` (default) swaps read/edit back to Pi's own definitions while it is in force (syncReadEdit).
     const byCwd = new Map<string, Map<string, ToolDefinition>>();
     const forCwd = (cwd: string, name: string): ToolDefinition => {
       let tools = byCwd.get(cwd);
@@ -680,16 +689,56 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       return tools.get(name)!;
     };
     const ours: string[] = [];
+    const anchoredTemplates = new Map<string, ToolDefinition>();
     for (const template of createOrcheTools({ cwd: process.cwd() })) {
       ours.push(template.name);
+      anchoredTemplates.set(template.name, template);
       pi.registerTool({
         ...template,
         execute: (id, params, signal, onUpdate, ctx) => forCwd(ctx.cwd, template.name).execute(id, params, signal, onUpdate, ctx),
       });
     }
-    pi.on("tool_result", (event, ctx) => spillToolResult(
-      event, ctx.cwd, process.env.PI_ORCHE_TOOL_EVENTS ? ctx.sessionManager.getSessionId() : undefined,
-    ));
+    /** Pi's own read/edit per cwd, for direct mode with `direct.readEdit: "native"`. */
+    const nativeByCwd = new Map<string, Map<string, ToolDefinition>>();
+    const nativeFor = (cwd: string, name: string): ToolDefinition => {
+      let tools = nativeByCwd.get(cwd);
+      if (!tools) {
+        tools = new Map<string, ToolDefinition>([["read", createReadToolDefinition(cwd) as unknown as ToolDefinition], ["edit", createEditToolDefinition(cwd) as unknown as ToolDefinition]]);
+        nativeByCwd.set(cwd, tools);
+      }
+      return tools.get(name)!;
+    };
+    let readEditInForce: DirectReadEdit = "anchored";
+    /**
+     * Main's read/edit for `mode` (MainModeState.apply calls it first): Pi's native pair in direct mode with `direct.readEdit:
+     * "native"`, orche's anchored pair otherwise. Re-registering a tool keeps its active state (Pi refreshes the registry in
+     * place), so the mode's tool set (apply) is unchanged; it only runs when the pair changes, i.e. on a mode change.
+     */
+    const syncReadEdit = (mode: MainMode) => {
+      const wanted: DirectReadEdit = mode === "direct" && directSettings.readEdit === "native" ? "native" : "anchored";
+      if (wanted === readEditInForce) return;
+      readEditInForce = wanted;
+      for (const name of NATIVE_READ_EDIT) {
+        const template = wanted === "native" ? nativeFor(process.cwd(), name) : anchoredTemplates.get(name)!;
+        pi.registerTool({
+          ...template,
+          execute: (id, params, signal, onUpdate, ctx) => (wanted === "native" ? nativeFor : forCwd)(ctx.cwd, name).execute(id, params, signal, onUpdate, ctx),
+        });
+      }
+    };
+    /** Main-session bash calls that got the default timeout (toolCallId -> seconds), for the note on a timed-out result. */
+    const defaultedTimeouts = new Map<string, number>();
+    pi.on("tool_result", async (event, ctx) => {
+      const spilled = await spillToolResult(
+        event, ctx.cwd, process.env.PI_ORCHE_TOOL_EVENTS ? ctx.sessionManager.getSessionId() : undefined,
+      );
+      const seconds = defaultedTimeouts.get(event.toolCallId);
+      defaultedTimeouts.delete(event.toolCallId);
+      if (seconds === undefined) return spilled;
+      const content = spilled?.content ?? event.content;
+      if (!isBashTimeout(content, spilled?.isError ?? event.isError)) return spilled;
+      return { ...spilled, content: [...content, { type: "text" as const, text: defaultTimeoutNote(seconds) }], ...(spilled?.structuredContent ?? event.structuredContent ? { structuredContent: spilled?.structuredContent ?? event.structuredContent } : {}) };
+    });
     pi.on("session_start", async (event, ctx) => {
       const active = pi.getActiveTools();
       // An explicit `--tools` / defaultTools selection that leaves out our tools is the user's choice: keep it.
@@ -701,7 +750,7 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       const found = await discoverConfiguredMainMode({ cwd: ctx.cwd, agentDir: options.agentDir ?? getAgentDir(), projectTrusted: ctx.isProjectTrusted() });
       // A legacy `mainMode: "strong"` is single with the profile strong (when the config defines it, else default).
       const knownProfiles = profileNames(found.profiles);
-      state.setConfig(found.mode, found.path, { profiles: knownProfiles, ...(found.legacyMode === LEGACY_STRONG_MODE ? { profile: knownProfiles.includes(LEGACY_STRONG_MODE) ? LEGACY_STRONG_MODE : DEFAULT_PROFILE } : {}) });
+      state.setConfig(found.mode, found.path, { profiles: knownProfiles, directTools: found.direct?.tools ?? DEFAULT_DIRECT.tools, ...(found.legacyMode === LEGACY_STRONG_MODE ? { profile: knownProfiles.includes(LEGACY_STRONG_MODE) ? LEGACY_STRONG_MODE : DEFAULT_PROFILE } : {}) });
       warningSettings = found.contextWarning ?? { ...DEFAULT_CONTEXT_WARNING, thresholds: [...DEFAULT_CONTEXT_WARNING.thresholds] };
       warningState = { warnedLevel: 0 };
       mainCompactionSettings = found.mainCompaction ?? { ...DEFAULT_MAIN_COMPACTION };
@@ -709,6 +758,9 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       lastTurnStartAt = 0;
       spawn = found.spawn ?? DEFAULT_SINGLE.spawn;
       bashReview = found.bashReview ?? { ...DEFAULT_BASH_REVIEW };
+      directSettings = found.direct ?? { ...DEFAULT_DIRECT };
+      bashTimeoutSettings = found.bashTimeout ?? { ...DEFAULT_BASH_TIMEOUT };
+      defaultedTimeouts.clear();
       // Only a model or a thinking level of its own changes main's hand-off rule; `{ "model": "main" }` and `thinking: "main"` keep
       // the earlier sentence's "main's CURRENT" for what they inherit.
       configuredTiers = found.models;
@@ -813,9 +865,13 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
     // request-local note at the end of its context (Pi's auto-retry included: `context` runs before each request) until a response
     // completes or the user aborts. Appended last, so the cached prefix of the request stays the same; never stored in the session.
     pi.on("context", event => {
+      // Main's tool images (screenshots) in the same request-local batches as a worker's (image-context.ts): once the images since
+      // the last pruning point exceed 8 or 8 MB, older tool images are replaced by a short note down to the newest 4 / 4 MB; user
+      // attachments and the transcript stay as they are. Unchanged (same array) without enough images.
+      const projected = projectImageContext(event.messages, IMAGE_CONTEXT_LIMITS);
       const note = longResponse.guidance();
-      if (!note) return undefined;
-      return { messages: [...event.messages, { role: "custom", customType: LONG_RESPONSE_GUIDANCE_TYPE, content: note, display: false, timestamp: Date.now() } as (typeof event.messages)[number]] };
+      if (!note) return projected === event.messages ? undefined : { messages: [...projected] as typeof event.messages };
+      return { messages: [...projected, { role: "custom", customType: LONG_RESPONSE_GUIDANCE_TYPE, content: note, display: false, timestamp: Date.now() } as (typeof event.messages)[number]] };
     });
     pi.on("message_update", event => { longResponse.messageUpdate(event.message as Parameters<LongResponseWatch["messageUpdate"]>[0]); });
     // Every mode: advise the user (not the model) when main's context fills up (context-warning.ts); direct mode names single mode,
@@ -842,7 +898,11 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       const review = await guardBashReview(event.toolName, event.input as Record<string, unknown>, {
         settings: bashReview, access: () => registryAccess(ctx.modelRegistry), cwd: ctx.cwd, task: lastUserText(ctx), signal: ctx.signal,
       });
-      return review ? { block: true, reason: review } : undefined;
+      if (review) return { block: true, reason: review };
+      // Only a call that will run gets main's default bash timeout (direct.ts); the review above saw the command as the model wrote it.
+      const seconds = applyDefaultBashTimeout(event.toolName, event.input as Record<string, unknown>, bashTimeoutSettings);
+      if (seconds !== undefined) defaultedTimeouts.set(event.toolCallId, seconds);
+      return undefined;
     });
     /**
      * The read-only window (mode.ts guardBusyToolCall): while a background job runs, or the task the user approved waits for it, main
