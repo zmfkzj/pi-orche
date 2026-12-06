@@ -11,7 +11,8 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { appendFile, cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { UPSTREAM, catalogRates, gradeWorkspace, loadTask, overlay, piArgs, seedProviderCatalog, piEnv, prepareWorkspace, pythonWrappers, textFiles, type Task } from "./env.js";
+import { AGENT, UPSTREAM, catalogRates, gradeWorkspace, loadTask, overlay, piArgs, seedProviderCatalog, piEnv, prepareWorkspace, pythonWrappers, textFiles, type Task } from "./env.js";
+import { FREEHAND, freehandArgs, freehandConfig, freehandEnv, freehandWireProblems, journalLeaks, journalStats, killMarked, resultEvent } from "./freehand.js";
 import { readable } from "../advisor-reviewer/tasks.js";
 import {
   LIMITS, armHasAdvisor, leakHits, primaryPass, redact, roleOfTranscript, sessionToolCalls, summarizeWire, terminalOf, toolEventStats, transcriptSessionId,
@@ -140,6 +141,20 @@ export async function collect(input: RunInput, task: Task, workspace: string, pa
   const roles = new Map<string, Role>([[meta.sessionId, "main"]]);
   const transcripts: { file: string; role: Role; session?: string; stats: TranscriptStats }[] = [];
   const leaks: string[] = [];
+  // FreeHand (arm kind freehand): its session log replaces the Pi transcripts; its native result status decides `done`.
+  let nativeStatus: string | undefined;
+  if (input.arm.kind === "freehand") {
+    const sessions = join(out, "freehand-home/sessions");
+    const dirs = existsSync(sessions) ? readdirSync(sessions).sort() : [];
+    const journal = dirs.flatMap(dir => readJsonl<any>(join(sessions, dir, "log/journal.jsonl")));
+    const result = resultEvent(readJsonl<any>(join(out, "events.jsonl")));
+    nativeStatus = result?.status;
+    const taskText = dirs.length ? await readFile(join(sessions, dirs[0]!, "task.md"), "utf8").catch(() => "") : "";
+    const prompt = await readFile(join(out, "prompt.txt"), "utf8").catch(() => undefined);
+    meta.freehand = { ...(meta.freehand ?? {}), sessions: dirs, resultStatus: nativeStatus, resultUsage: result?.usage, stats: journalStats(journal), promptVerbatim: prompt !== undefined && taskText.includes(prompt) };
+    leaks.push(...journalLeaks(journal).map(hit => `freehand journal: ${hit}`));
+  }
+
   for (const file of [...jsonlFiles(join(out, "sessions")), ...jsonlFiles(join(out, "records")).filter(path => path.includes("/workers/"))]) {
     const text = await readFile(file, "utf8");
     const session = transcriptSessionId(text);
@@ -152,17 +167,49 @@ export async function collect(input: RunInput, task: Task, workspace: string, pa
   meta.leakAudit = { hits: leaks };
   const wire = readJsonl<WireEntry>(join(out, "wire.jsonl"));
   meta.wire = summarizeWire(wire, { roles, rates: meta.rates, expectAdvisor: armHasAdvisor(input.arm) });
+  if (input.arm.kind === "freehand") meta.wire.unexpected.push(...freehandWireProblems(wire).map(problem => `freehand ${problem}`));
   meta.toolEvents = toolEventStats(readJsonl<any>(join(out, "tool-events.jsonl")));
   const ok = wire.filter(entry => entry.method === "POST" && entry.model && entry.status === 200).length;
   if (!meta.infra && ok === 0) meta.infra = `no successful model request (pi exit ${meta.pi?.code}${meta.pi?.signal ? ` ${meta.pi.signal}` : ""})`;
-  meta.terminal = terminalOf({ kind: input.arm.kind, infra: meta.infra, guardFired: !!meta.pi?.guardFired, code: meta.pi?.code ?? null, signal: meta.pi?.signal ?? null, taskStatuses: records.map(record => record.status) });
-  meta.finalText = finalText(join(out, "events.jsonl")).slice(-6000);
+  meta.terminal = terminalOf({ kind: input.arm.kind, infra: meta.infra, guardFired: !!meta.pi?.guardFired, code: meta.pi?.code ?? null, signal: meta.pi?.signal ?? null, taskStatuses: records.map(record => record.status), ...(nativeStatus !== undefined ? { nativeStatus } : {}) });
+  meta.finalText = (input.arm.kind === "freehand" ? String(resultEvent(readJsonl<any>(join(out, "events.jsonl")))?.summary ?? "") : finalText(join(out, "events.jsonl"))).slice(-6000);
   const started = now();
   const { grade, integrity } = existsSync(join(out, "workspace-final")) ? await gradeWorkspace(task, join(out, "workspace-final")) : { grade: { passed: false, error: "no final workspace", checks: {} }, integrity: { violations: [], suspicious: [] } };
   await write(join(out, "grade.json"), { grade, integrity, gradedAt: new Date().toISOString(), ms: now() - started });
   meta.grade = { passed: grade.passed, ...(grade.error ? { error: grade.error } : {}), checks: Object.fromEntries(Object.entries(grade.checks).map(([name, check]) => [name, check.passed])) };
   meta.integrity = integrity;
   meta.primaryPass = primaryPass({ terminal: meta.terminal, gradePassed: grade.error ? undefined : grade.passed, integrity });
+}
+
+/**
+ * One FreeHand run (arm kind freehand, freehand.ts): a fresh FREEHAND_HOME holding only the connection config, the headless CLI
+ * in JSON mode with the same prompt, workspace, Python wrappers and guard as the Pi arms, then leftover processes killed and
+ * the FreeHand home (sessions, journal, trace) kept as evidence. `meta.pi` keeps the guarded process result under the Pi name.
+ */
+async function runFreehand(input: RunInput, workspace: string, proxyUrl: string, apiKey: string, pathPrefix: string | undefined, meta: any, save: () => Promise<void>): Promise<void> {
+  const { out } = input;
+  const task = await loadTask(input.task);
+  const home = join(input.temp, "freehand-home");
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  meta.freehandConfig = freehandConfig(proxyUrl);
+  await write(join(home, "config.json"), meta.freehandConfig);
+  const prompt = userPrompt(task);
+  await writeFile(join(out, "prompt.txt"), prompt);
+  const args = freehandArgs(prompt);
+  meta.freehandArgs = args.map(arg => arg === prompt ? "<prompt.txt>" : arg);
+  meta.workspace = workspace;
+  const mark = `${input.unit}@${process.pid}`;
+  const env = freehandEnv(process.env, { home, temp: input.temp, apiKey, mark, ...(pathPrefix ? { pathPrefix } : {}) });
+  meta.freehandBin = FREEHAND;
+  meta.freehandVersion = execFileSync(FREEHAND, ["--version"], { env }).toString().trim();
+  meta.homeFiles = readdirSync(home).sort();
+  await save();
+  try {
+    meta.pi = await runGuarded(FREEHAND, args, { cwd: workspace, env, stdout: join(out, "events.jsonl"), stderr: join(out, "stderr.txt"), guardMs: LIMITS.piGuardMs });
+  } finally {
+    meta.freehand = { leftoversKilled: killMarked(mark) };
+    await cp(home, join(out, "freehand-home"), { recursive: true }).catch(error => { meta.freehandHomeCopyError = String(error); });
+  }
 }
 
 async function main(input: RunInput): Promise<void> {
@@ -182,6 +229,12 @@ async function main(input: RunInput): Promise<void> {
   let seeded: string | undefined;
   try {
     proxy = await startProxy(join(out, "wire.jsonl"));
+    if (input.arm.kind === "freehand") {
+      const apiKey = String(JSON.parse(await readFile(join(AGENT, "cliproxyapi.json"), "utf8")).apiKey ?? "");
+      secrets = [apiKey];
+      await runFreehand(input, workspace, proxy.url, apiKey, pathPrefix, meta, save);
+    }
+    else {
     seeded = await seedProviderCatalog(proxy.url);
     meta.providerCatalogSeeded = seeded !== undefined;
     const { apiKey, secrets: overlaySecrets } = await overlay(agentDir, proxy.url, input.arm.kind, input.arm.config);
@@ -199,6 +252,7 @@ async function main(input: RunInput): Promise<void> {
     await save();
     meta.piBin = PI;
     meta.pi = await runGuarded(PI, args, { cwd: workspace, env: piEnv(process.env, { agentDir, sessionDir, temp: input.temp, proxyUrl: proxy.url, apiKey, ...(pathPrefix ? { pathPrefix } : {}), toolEvents: join(out, "tool-events.jsonl") }), stdout: join(out, "events.jsonl"), stderr: join(out, "stderr.txt"), guardMs: LIMITS.piGuardMs });
+    }
   } catch (error) {
     meta.infra = `harness: ${String(error instanceof Error ? error.stack ?? error.message : error).slice(0, 2000)}`;
   } finally {

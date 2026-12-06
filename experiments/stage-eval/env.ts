@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { MODEL, THINKING, orcheConfig, type Kind, type Rates } from "./protocol.js";
+import { MODEL, THINKING, isOrcheKind, orcheConfig, type Kind, type Rates } from "./protocol.js";
 
 import { gradeWorkspace as gradeCode, loadTask as loadCode, type Task } from "../ultra-ab/env.js";
 import { IMAGE_INSTRUCTION, IMAGE_TASK_ID, gradeImage } from "./image-task.js";
@@ -58,7 +58,7 @@ export async function overlay(dir: string, proxyUrl: string, kind: Kind, config?
   await writeFile(join(dir, "cliproxyapi.json"), JSON.stringify({ ...connection, baseUrl: proxyUrl, fast: false }), { mode: 0o600 });
   await writeFile(join(dir, "settings.json"), JSON.stringify({ defaultProvider: MODEL.provider, defaultModel: MODEL.id, defaultThinkingLevel: THINKING, quietStartup: true, transport: "sse" }, null, 2));
   const secrets: string[] = [String(connection.apiKey ?? "")];
-  if (kind !== "pure") {
+  if (isOrcheKind(kind)) {
     await writeFile(join(dir, "orche.config.json"), JSON.stringify(orcheConfig(kind, config), null, 2));
     // orche's Bash safety review (product default on) asks the Jev classifier (typesafe/jev-latest) before mutating commands; the
     // user's setup has that credential. Only the typesafe entry is copied (0600, removed with the run's temp dir). Pure Pi has no

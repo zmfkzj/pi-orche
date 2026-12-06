@@ -1,0 +1,14 @@
+{
+  "out": "results/stage-eval/abc-2026-12-06-smoke",
+  "phase": "smoke",
+  "tasks": ["stravalib__stravalib-709_interface"],
+  "arms": [{"name": "A", "kind": "pure"}, {"name": "B", "kind": "direct", "runtime": "latest-2026-12-06"}, {"name": "C", "kind": "single", "runtime": "latest-2026-12-06"}],
+  "repeats": 1,
+  "seed": "stage-eval-abc-2026-12-06-smoke",
+  "concurrency": 3,
+  "scratch": "/var/tmp/pi-arthur/pi-orche/01a24aa2-ad11-7160-bc85-a3d5b2709f46/W2/abc/scratch",
+  "sweCache": "/var/tmp/pi-arthur/pi-orche/01a24aa2-ad11-7160-bc85-a3d5b2709f46/W2/abc/swe-cache",
+  "maxRuns": 6,
+  "budgetUsd": 15,
+  "piBin": "/home/arthur/.bun/bin/pi"
+}

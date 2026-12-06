@@ -1,0 +1,15 @@
+{
+  "out": "results/stage-eval/freehand-2026-12-06",
+  "phase": "freehand",
+  "tasks": ["d8-build-graph", "d1-transactional-outbox", "sqlfluff__sqlfluff-7615", "scientific-python__docstub-123", "tox-dev__tox-3904", "pypa__build-1027", "youssofal__mtplx-21", "stravalib__stravalib-709_interface"],
+  "arms": [{"name": "F", "kind": "freehand"}],
+  "repeats": 3,
+  "seed": "stage-eval-freehand-2026-12-06",
+  "concurrency": 8,
+  "scratch": "/var/tmp/pi-arthur/pi-orche/01a24aa2-ad11-7160-bc85-a3d5b2709f46/W2/abc/scratch",
+  "sweCache": "/var/tmp/pi-arthur/pi-orche/01a24aa2-ad11-7160-bc85-a3d5b2709f46/W2/abc/swe-cache",
+  "maxRuns": 32,
+  "budgetUsd": 80,
+  "piBin": "/home/arthur/.bun/bin/pi",
+  "freehandBin": "/var/tmp/pi-arthur/pi-orche/01a24aa2-ad11-7160-bc85-a3d5b2709f46/W2/freehand/venv/bin/freehand"
+}

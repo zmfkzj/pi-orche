@@ -20,7 +20,10 @@ export const ADVISOR_MODEL = { provider: "cliproxyapi", id: "gpt-6-astra" } as c
 export const ADVISOR_MODEL_REF = `${ADVISOR_MODEL.provider}/${ADVISOR_MODEL.id}`;
 export const THINKING = "high";
 
-export type Kind = "pure" | "direct" | "single" | "single-advisor";
+/** `freehand`: the real microsoft/FreeHand CLI on the same model, effort, prompt, proxy, workspace and grader (freehand.ts). */
+export type Kind = "pure" | "direct" | "single" | "single-advisor" | "freehand";
+export type OrcheKind = Exclude<Kind, "pure" | "freehand">;
+export const isOrcheKind = (kind: Kind): kind is OrcheKind => kind !== "pure" && kind !== "freehand";
 /**
  * `config`: orche.config.json overrides of an orche arm (experiments/synergy factorial arms), merged over {@link orcheConfig}: a
  * `single` object is merged key by key, every other key replaces the base value. Absent in every stage-eval plan.
@@ -46,7 +49,7 @@ export const LIMITS = {
  * advisor route gpt-6-astra with main's thinking) with every solver tier pinned to the evaluation model. Product defaults
  * everywhere else (limits, thinking policy, compaction, read nodes). Specialist routes and images are not exercised and omitted.
  */
-export function orcheConfig(kind: Exclude<Kind, "pure">, overrides?: Record<string, unknown>): Record<string, unknown> {
+export function orcheConfig(kind: OrcheKind, overrides?: Record<string, unknown>): Record<string, unknown> {
   const base = baseOrcheConfig(kind);
   if (!overrides) return base;
   const { single, ...rest } = overrides;
@@ -54,9 +57,9 @@ export function orcheConfig(kind: Exclude<Kind, "pure">, overrides?: Record<stri
 }
 
 /** Whether an arm runs the plan advisor (its kind, or a `single.advisor` override). */
-export const armHasAdvisor = (arm: Pick<Arm, "kind" | "config">): boolean => arm.kind !== "pure" && ((orcheConfig(arm.kind, arm.config).single as { advisor?: boolean }).advisor === true);
+export const armHasAdvisor = (arm: Pick<Arm, "kind" | "config">): boolean => isOrcheKind(arm.kind) && ((orcheConfig(arm.kind, arm.config).single as { advisor?: boolean }).advisor === true);
 
-function baseOrcheConfig(kind: Exclude<Kind, "pure">): Record<string, unknown> {
+function baseOrcheConfig(kind: OrcheKind): Record<string, unknown> {
   return {
     mainMode: kind === "direct" ? "direct" : "single",
     // Required by the route-config parser (an object); no role route is exercised.
@@ -132,13 +135,15 @@ export type Terminal = "done" | "blocked" | "failed" | "timeout" | "cancelled" |
 /**
  * Terminal status of one run. Every arm: `infra` (no successful model request / harness failure), `harness-timeout` (the guard
  * killed the process group), `exit-error` (Pi exited non-zero or by a signal). Then pure and direct: `done`. Single arms: the
- * status of the LAST orche task the request started (`no-task` when main never delegated).
+ * status of the LAST orche task the request started (`no-task` when main never delegated). FreeHand: `done` only when its own
+ * headless `result` status is `done` (exit 0 also follows e.g. a turn limit), otherwise `failed`.
  */
-export function terminalOf(input: { kind: Kind; infra?: string; guardFired: boolean; code: number | null; signal?: string | null; taskStatuses: readonly string[] }): Terminal {
+export function terminalOf(input: { kind: Kind; infra?: string; guardFired: boolean; code: number | null; signal?: string | null; taskStatuses: readonly string[]; nativeStatus?: string }): Terminal {
   if (input.infra) return "infra";
   if (input.guardFired) return "harness-timeout";
   if (input.code !== 0 || input.signal) return "exit-error";
   if (input.kind === "pure" || input.kind === "direct") return "done";
+  if (input.kind === "freehand") return input.nativeStatus === "done" ? "done" : "failed";
   const last = input.taskStatuses.at(-1);
   if (!last) return "no-task";
   if (last === "done" || last === "blocked" || last === "failed" || last === "cancelled") return last;

@@ -1,0 +1,15 @@
+{
+  "out": "results/stage-eval/freehand-2026-12-06-smoke",
+  "phase": "smoke",
+  "tasks": ["stravalib__stravalib-709_interface"],
+  "arms": [{"name": "F", "kind": "freehand"}],
+  "repeats": 1,
+  "seed": "stage-eval-freehand-2026-12-06-smoke",
+  "concurrency": 8,
+  "scratch": "/var/tmp/pi-arthur/pi-orche/01a24aa2-ad11-7160-bc85-a3d5b2709f46/W2/abc/scratch",
+  "sweCache": "/var/tmp/pi-arthur/pi-orche/01a24aa2-ad11-7160-bc85-a3d5b2709f46/W2/abc/swe-cache",
+  "maxRuns": 2,
+  "budgetUsd": 10,
+  "piBin": "/home/arthur/.bun/bin/pi",
+  "freehandBin": "/var/tmp/pi-arthur/pi-orche/01a24aa2-ad11-7160-bc85-a3d5b2709f46/W2/freehand/venv/bin/freehand"
+}

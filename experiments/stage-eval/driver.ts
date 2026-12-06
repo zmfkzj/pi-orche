@@ -29,6 +29,8 @@ export interface Plan {
   scratch: string; sweCache: string; maxRuns: number; budgetUsd: number;
   /** Absolute path of the Pi CLI under test (the installed one). */
   piBin: string;
+  /** Absolute path of the FreeHand CLI under test (plans with a `freehand` arm). */
+  freehandBin?: string;
 }
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
@@ -37,7 +39,7 @@ export async function freezeHarness(out: string): Promise<string> {
   const sources = [
     // The files a run executes (run-one.ts runs from this frozen copy). Analysis tools, the env builder and the driver itself are
     // not part of a run and may evolve (the driver records its plan, order and runtimes in plan-<phase>.json).
-    { dir: HERE, name: "stage-eval", files: ["run-one.ts", "protocol.ts", "env.ts", "proxy.mjs", "image-task.ts"] },
+    { dir: HERE, name: "stage-eval", files: ["run-one.ts", "protocol.ts", "env.ts", "proxy.mjs", "image-task.ts", "freehand.ts"] },
     { dir: join(HERE, "../ultra-ab"), name: "ultra-ab", files: ["env.ts", "protocol.ts"] },
     { dir: join(HERE, "../advisor-reviewer"), name: "advisor-reviewer", files: ["tasks.ts", "protocol.ts"] },
   ];
@@ -118,7 +120,7 @@ export async function drive(plan: Plan, options: { runner?: (unit: Unit, input: 
     }
     await saveManifest();
     await log(`${units.length} units, ${count().completed ?? 0} completed, spent $${spent.toFixed(2)}, concurrency ${plan.concurrency}, budget $${plan.budgetUsd}, maxRuns ${plan.maxRuns}`);
-    const env = { ...process.env, STAGE_EVAL_REPO: REPO, ULTRA_AB_REPO: REPO, ADVISOR_BENCH_REPO: REPO, ADVISOR_BENCH_SWE_CACHE: plan.sweCache, TMPDIR: plan.scratch, STAGE_EVAL_PI: plan.piBin };
+    const env = { ...process.env, STAGE_EVAL_REPO: REPO, ULTRA_AB_REPO: REPO, ADVISOR_BENCH_REPO: REPO, ADVISOR_BENCH_SWE_CACHE: plan.sweCache, TMPDIR: plan.scratch, STAGE_EVAL_PI: plan.piBin, ...(plan.freehandBin ? { STAGE_EVAL_FREEHAND: plan.freehandBin } : {}) };
 
     const runUnit = async (unit: Unit): Promise<void> => {
       const dir = unitDir(unit), state = states.get(unit.id)!;
