@@ -899,8 +899,8 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
         .then(recovered => { if (recovered.length) ctx.ui.notify(`orche: closed ${recovered.length} orphaned task record${recovered.length === 1 ? "" : "s"} as interrupted (their process ended while running).`, "info"); })
         .catch(() => undefined);
       state.apply();
-      // A session that starts (or resumes) above the notice level gets context_prune at once (model-context.ts).
-      modelContext.activate(pi, ctx);
+      // Direct with model-driven context declares context_prune from the start, never mid-run (model-context.ts).
+      modelContext.activate(pi);
       showMode(ctx);
       if (found.error) ctx.ui.notify(`orche: ${found.error}; using the default mode ${state.session}`, "warning");
       // `strong` was merged into single: the config loader's warning (found.warnings) says so with the profile it maps to.

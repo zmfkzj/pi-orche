@@ -67,12 +67,16 @@ In direct mode main does the work itself, so it is also the orchestrator (`orche
 FreeHand (F in [stage-eval-freehand-2026-12-06.md](stage-eval-freehand-2026-12-06.md)) leaves context management to the model: it
 sees its context size after every turn and edits its own transcript. Direct applies part of that ([model-context.ts](../src/extension/model-context.ts)):
 
-- The limit stays `mainCompaction` (`usageRatio` of the current window, `maxTokens` cap), measured with Pi's own estimate. From 80% of
-  it on, `context_prune` is declared and a request-local note (never persisted) ends some requests: usage, the limit, and the largest
-  earlier tool results with their entry ids. Above the limit the note asks to prune first. Nothing is forced: no run is interrupted,
-  no turn started, no summary written; below 80% of the limit the request has neither note nor tool.
-- The note is spaced: never on two requests in a row, then every 8 requests (every 3 above the limit, at once when the limit is first
-  crossed). Pi marks the last message block for the prompt cache, and on a note request that block is the note, so its cache entry
+- The limit stays `mainCompaction` (`usageRatio` of the current window, `maxTokens` cap), measured with Pi's own estimate.
+  `context_prune` is declared from the session start (direct with `"model"`), never mid-run: the tool list is part of the prefix
+  Anthropic binds thinking blocks to, and declaring it when the context first reached 80% of the limit dropped every earlier thinking
+  block (`prefix_binding_mismatch`; 2026-12-06 agent_workflow: 65 at once, 2026-12-07 razy_miniapp: 31) and rewrote the prompt cache.
+- Only above the limit, and only when some result is worth pruning (below), a request-local note (never persisted) ends some
+  requests: usage, the limit, and those results with their entry ids, asking to prune them first, all in one `context_prune` call.
+  Nothing is forced: no run is interrupted, no turn started, no summary written. Every prune also changes the conversation before the
+  reasoning that follows the pruned result, so the provider stops sending that reasoning; the note therefore no longer invites
+  pruning from 80% of the limit on (each early prune lost it again), and asks for one batch at the limit, like a compaction would.
+- The note is spaced: at once the first time, never on two requests in a row, then every 3 requests while it applies. Pi marks the last message block for the prompt cache, and on a note request that block is the note, so its cache entry
   is never read again; the next request reads the entry of the last note-free request (within the provider's ~20-block lookback).
   A note on every request left no such entry: on 2026-12-07 (edge_emule, `bts/claude-opus-5-5` over CLIProxyAPI, ~237k context
   above the limit) 18 requests in a row read only the ~13k-token system prompt from cache and rewrote ~230k tokens each.
@@ -82,7 +86,7 @@ sees its context size after every turn and edits its own transcript. Direct appl
   model's Pi `cost`, Anthropic's 0.1 / 1.25 without prices; savings counted over 20 later requests). With the prices of
   `bts/claude-opus-5-5` over CLIProxyAPI (read 0.05, write 2) a result must be about 65% of the context from it on, so in practice
   a large result just read; of the 189 results pruned in the 2026-12-07 edge_emule session 8 pass. Above the limit with nothing
-  worth pruning the note says so and asks for nothing.
+  worth pruning there is no note (it would only cost the reasoning of the turn that reads it).
 - `context_prune({ prune: [{ id, keep? }] })` replaces the content of earlier tool results with `[pruned by you with context_prune: <call>,
   <size>; kept: <keep>]`. Only tool results (the bulk of a coding session, and the safe choice: every tool call keeps its result, the
   user's and the model's own messages stay). The edits are queued and appended as Pi `context_edit` entries at the end of the turn

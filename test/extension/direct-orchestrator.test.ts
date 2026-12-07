@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage as reply, fauxProvider, type FauxResponseStep } from "@earendil-works/pi-ai";
-import { cachePrices, contextNote, DEFAULT_CACHE_PRICES, ModelContext, MODEL_CONTEXT_NOTE_TYPE, NOTE_EVERY, NOTE_EVERY_OVER, NOTICE_SHARE, noteDue, PRUNE_HORIZON_REQUESTS, prunableEntries, prunedContent, PRUNED_MARK, worthPruning } from "../../src/extension/model-context.js";
+import { cachePrices, contextNote, DEFAULT_CACHE_PRICES, ModelContext, MODEL_CONTEXT_NOTE_TYPE, NOTE_EVERY, noteDue, PRUNE_HORIZON_REQUESTS, prunableEntries, prunedContent, PRUNED_MARK, worthPruning } from "../../src/extension/model-context.js";
 import { applyDirectTier, cliChoice } from "../../src/extension/main-model.js";
 import { CONTEXT_TOOL, MAIN_SPAWN_TOOL } from "../../src/extension/mode.js";
 import { createHarness, tool, type Harness } from "./harness.js";
@@ -44,15 +44,16 @@ describe("model-driven context: units", () => {
     expect(prunableEntries(projection)).toEqual([{ id: "r1", toolName: "bash", label: "bash npm test", chars: 8_000, charsFrom: 8_000 + prunedText.length }]);
     expect(prunableEntries(projection, new Set(["r1"]))).toEqual([]);
   });
-  it("the note: nothing below the notice level, usage and ids from it, a demand above the limit", () => {
+  it("the note: nothing up to the limit (no invitation to prune early), above it usage, ids and one batched prune", () => {
     const listed = prunableEntries(projection);
-    expect(contextNote({ tokens: 30_000 * NOTICE_SHARE - 1, contextWindow: 200_000, limit: 30_000 }, listed)).toBeUndefined();
-    const near = contextNote({ tokens: 25_000, contextWindow: 200_000, limit: 30_000 }, listed)!;
-    expect(near).toContain("[orche context] Your context is 25k tokens (13% of 200k); your limit is 30k.");
-    expect(near).toContain("Earlier tool results worth pruning, largest first");
-    expect(near).toContain("- r1 · bash npm test · 2k tokens");
-    expect(near).not.toContain("You are over it");
-    expect(contextNote({ tokens: 31_000, contextWindow: 200_000, limit: 30_000 }, listed)).toContain("You are over it: before your next step, prune");
+    expect(contextNote({ tokens: 25_000, contextWindow: 200_000, limit: 30_000 }, listed)).toBeUndefined();
+    expect(contextNote({ tokens: 30_000, contextWindow: 200_000, limit: 30_000 }, listed)).toBeUndefined();
+    const over = contextNote({ tokens: 31_000, contextWindow: 200_000, limit: 30_000 }, listed)!;
+    expect(over).toContain("[orche context] Your context is 31k tokens (16% of 200k); your limit is 30k.");
+    expect(over).toContain("You are over it: before your next step, prune what you no longer need of the results listed below, all in one context_prune call.");
+    expect(over).toContain("your earlier reasoning after that result is no longer sent, so prune once, in a single call");
+    expect(over).toContain("Earlier tool results worth pruning, largest first");
+    expect(over).toContain("- r1 · bash npm test · 2k tokens");
     expect(prunedContent(listed[0]!, "3 tests fail in a.test.ts:12")).toEqual([{ type: "text", text: `${PRUNED_MARK}: bash npm test, 2k tokens; kept: 3 tests fail in a.test.ts:12]` }]);
   });
   it("only results worth pruning are listed: the rewrite from the result on against the reads it saves (2026-12-07 edge_emule)", () => {
@@ -71,23 +72,16 @@ describe("model-driven context: units", () => {
     expect(worthPruning({ chars: Math.floor(share * 100_000) - 1, charsFrom: 100_000 }, opus)).toBe(false);
     // No cache premium (writes no dearer than reads): every prune pays.
     expect(worthPruning({ chars: 1, charsFrom: 1_000_000 }, { read: 1, write: 1 })).toBe(true);
-    // Over the limit with nothing worth pruning: no demand to prune, nothing listed.
+    // Over the limit with nothing worth pruning: no note at all (it would only cost the reading turn's reasoning).
     const old = [{ id: "r0", toolName: "bash", label: "bash ls", chars: 8_000, charsFrom: 800_000 }];
-    const over = contextNote({ tokens: 31_000, contextWindow: 200_000, limit: 30_000 }, old, opus)!;
-    expect(over).toContain("You are over it, but no earlier tool result is worth pruning now");
-    expect(over).not.toContain("- r0");
-    expect(over).toContain("No earlier tool result is worth pruning now.");
+    expect(contextNote({ tokens: 31_000, contextWindow: 200_000, limit: 30_000 }, old, opus)).toBeUndefined();
   });
-  it("the note is spaced: never on two requests in a row, then every NOTE_EVERY (NOTE_EVERY_OVER above the limit), at once on crossing the limit", () => {
+  it("the note is spaced: at once the first time, never on two requests in a row, then every NOTE_EVERY", () => {
     expect(NOTE_EVERY).toBeGreaterThanOrEqual(2);
-    expect(NOTE_EVERY_OVER).toBeGreaterThanOrEqual(2);
-    expect(noteDue(5, false, undefined)).toBe(true);
-    expect(noteDue(6, true, { request: 5, over: false })).toBe(false); // crossing right after a note: wait one request
-    expect(noteDue(7, true, { request: 5, over: false })).toBe(true);
-    expect(noteDue(5 + NOTE_EVERY - 1, false, { request: 5, over: false })).toBe(false);
-    expect(noteDue(5 + NOTE_EVERY, false, { request: 5, over: false })).toBe(true);
-    expect(noteDue(5 + NOTE_EVERY_OVER - 1, true, { request: 5, over: true })).toBe(false);
-    expect(noteDue(5 + NOTE_EVERY_OVER, true, { request: 5, over: true })).toBe(true);
+    expect(noteDue(5, undefined)).toBe(true);
+    expect(noteDue(6, 5)).toBe(false);
+    expect(noteDue(5 + NOTE_EVERY - 1, 5)).toBe(false);
+    expect(noteDue(5 + NOTE_EVERY, 5)).toBe(true);
   });
   it("ModelContext.note over the limit on every request (2026-12-07 edge_emule): no two notes in a row, so each next request reads a note-free cache entry", () => {
     const mc = new ModelContext({ enabled: () => true, limit: () => 30_000 });
@@ -97,8 +91,8 @@ describe("model-driven context: units", () => {
     const over = Array.from({ length: 10 }, () => mc.note(pi, ctx) !== undefined);
     expect(over).toEqual([true, false, false, true, false, false, true, false, false, true]);
     expect(over.some((note, i) => note && over[i - 1])).toBe(false);
-    // Below the notice level: nothing, and the tool must be declared for any note.
-    tokens = 1_000;
+    // At or below the limit: nothing, and the tool must be declared for any note.
+    tokens = 30_000;
     expect(mc.note(pi, ctx)).toBeUndefined();
     tokens = 31_000;
     expect(mc.note({ getActiveTools: () => [] }, ctx)).toBeUndefined();
@@ -129,7 +123,8 @@ describe("model-driven context in a real direct session", () => {
     });
     const compact = vi.spyOn(h.session, "compact");
     await writeFile(join(h.cwd, "big.txt"), BIG);
-    expect(h.session.getActiveToolNames()).not.toContain(CONTEXT_TOOL);
+    // Declared from the session start, so the tool list never changes mid-run (Anthropic's thinking-block prefix binding).
+    expect(h.session.getActiveToolNames()).toContain(CONTEXT_TOOL);
     await h.session.prompt("Read big.txt.");
     // The note at the end of the request (request-local), with the read's entry id; the tool was declared for that request.
     expect(MODEL_CONTEXT_NOTE_TYPE).toBe("orche-context");
@@ -154,12 +149,21 @@ describe("model-driven context in a real direct session", () => {
     expect(projected).not.toContain("ROW-449");
   }, 30_000);
 
-  it("below the notice level nothing is added and context_prune stays undeclared (lean)", async () => {
+  it("below the limit no note is added; context_prune is declared in the leading system message and the tool set never changes mid-run", async () => {
     let seen = "";
-    const h = await harness({ mainMode: "direct", mainCompaction: LOW_LIMIT, mainSteps: [tool("read", { path: "greeting.txt" }), context => { seen = textOf(context); return reply("ok"); }], orcheSteps: [] });
+    type SystemLike = { role: string; toolsAdded?: { name: string }[]; toolsRemoved?: unknown[] };
+    const requests: SystemLike[][] = [];
+    const record = (context: { messages: unknown[] }) => { requests.push((context.messages as SystemLike[]).filter(message => message.role === "system")); };
+    const h = await harness({ mainMode: "direct", mainCompaction: LOW_LIMIT, mainSteps: [context => { record(context); return tool("read", { path: "greeting.txt" }); }, context => { record(context); seen = textOf(context.messages); return reply("ok"); }], orcheSteps: [] });
     await h.session.prompt("Read greeting.txt.");
-    expect(seen).not.toContain("[orche context]");
-    expect(h.session.getActiveToolNames()).not.toContain(CONTEXT_TOOL);
+    expect(seen).not.toContain("[orche context] Your context is");
+    expect(h.session.getActiveToolNames()).toContain(CONTEXT_TOOL);
+    expect(requests).toHaveLength(2);
+    for (const systems of requests) {
+      // Anthropic binds thinking blocks to the prefix, tools included: a tool added later would drop every earlier block.
+      expect(systems[0]!.toolsAdded?.map(item => item.name)).toContain(CONTEXT_TOOL);
+      expect(systems.slice(1).filter(message => message.toolsAdded?.length || message.toolsRemoved?.length)).toEqual([]);
+    }
   });
 
   it("mainCompaction.direct api: direct keeps the compaction path and never gets context_prune; single never has it", async () => {

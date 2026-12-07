@@ -54,7 +54,7 @@ describe("mainMode: tool sets", () => {
     expect(active.includes("orche_task")).toBe(mainMode === "single");
     if (mainMode === "single") expect(active).toEqual(expect.arrayContaining(INSPECTION));
     else {
-      expect([...active].sort()).toEqual(["bash", "edit", "grep", "orche_spawn", "read", "write"]);
+      expect([...active].sort()).toEqual(["bash", "context_prune", "edit", "grep", "orche_spawn", "read", "write"]);
       for (const name of LEAN_OFF) expect(active).not.toContain(name);
     }
   });
@@ -84,7 +84,7 @@ describe("mainMode: tool sets", () => {
     expect(h.session.getActiveToolNames()).toEqual(expect.arrayContaining([...INSPECTION, "orche_task"]));
     await h.session.prompt("/orche mode direct");
     await h.session.reload();
-    expect([...h.session.getActiveToolNames()].sort()).toEqual(["bash", "edit", "grep", "orche_spawn", "read", "write"]);
+    expect([...h.session.getActiveToolNames()].sort()).toEqual(["bash", "context_prune", "edit", "grep", "orche_spawn", "read", "write"]);
     expect(h.session.getToolDefinition("read")?.description).not.toContain("LINE#TAG");
     expect(h.orche.faux.state.callCount).toBe(0);
   });

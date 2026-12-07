@@ -48,7 +48,7 @@ export interface MainCompactionSettings {
   maxTokens?: number;
   /**
    * Direct mode's strategy at the limit (docs/direct-mode.md "Context"): `model` (default) leaves it to the model, which prunes its
-   * own earlier tool results with context_prune (model-context.ts) and is told its usage from 80% of the limit on; `api` compacts
+   * own earlier tool results with context_prune (model-context.ts) when told so above the limit; `api` compacts
    * through Pi's `ctx.compact()` as in the delegating modes, which always do.
    */
   direct: MainContextStrategy;

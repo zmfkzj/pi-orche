@@ -4,16 +4,20 @@
  * own context it no longer needs and prunes it, through Pi's native append-only `context_edit` entries.
  *
  * - The limit is main's compaction threshold (`mainCompaction` usageRatio / maxTokens of the current model's window, Pi's own
- *   estimate `ctx.getContextUsage()`). From {@link NOTICE_SHARE} of it on, `context_prune` is activated and a request-local note
- *   (never persisted) goes at the end of some requests: usage, the limit, and the largest earlier tool results with their entry
- *   ids. Above the limit the note asks to prune before anything else. Nothing is forced: the run is never interrupted and no turn
- *   is started for it. Below the notice level nothing is added and the tool is not declared (lean).
- * - The note is spaced ({@link noteDue}): never on two requests in a row, then every {@link NOTE_EVERY} requests (every
- *   {@link NOTE_EVERY_OVER} above the limit, at once when the limit is first crossed). Pi marks the last message block for the
- *   prompt cache, which is the note: the entry a note request writes ends in a note that later requests no longer carry, so it is
- *   never read again. A later request reads the entry of the last request without a note, found within the provider's ~20-block
- *   lookback. A note on every request left no such entry: on 2026-12-07 (edge_emule, bts/claude-opus-5-5 over CLIProxyAPI, ~237k
- *   context above the limit) each of 18 requests in a row read only the system prompt and rewrote the whole conversation.
+ *   estimate `ctx.getContextUsage()`). `context_prune` is declared from the start of the session ({@link ModelContext.activate}):
+ *   the tool list is part of the prefix Anthropic binds thinking blocks to, so declaring it mid-session dropped every earlier
+ *   thinking block (`prefix_binding_mismatch`) and rewrote the whole prompt cache (2026-12-06 agent_workflow: 65 blocks at once).
+ * - Only above the limit, and only when some result is worth pruning, a request-local note (never persisted) goes at the end of
+ *   some requests: usage, the limit, and those results with their entry ids, asking to prune them before anything else, all in
+ *   one call. Nothing is forced: the run is never interrupted and no turn is started for it. Every prune changes the conversation
+ *   before the reasoning that follows the pruned result, so the provider drops that reasoning from later requests; pruning once,
+ *   at the limit, replaces the earlier invitation to prune from 80% of the limit on, which lost it on every prune.
+ * - The note is spaced ({@link noteDue}): never on two requests in a row, at once when it first applies and then every
+ *   {@link NOTE_EVERY} requests. Pi marks the last message block for the prompt cache, which is the note: the entry a note request
+ *   writes ends in a note that later requests no longer carry, so it is never read again. A later request reads the entry of the
+ *   last request without a note, found within the provider's ~20-block lookback. A note on every request left no such entry: on
+ *   2026-12-07 (edge_emule, bts/claude-opus-5-5 over CLIProxyAPI, ~237k context above the limit) each of 18 requests in a row read
+ *   only the system prompt and rewrote the whole conversation.
  * - Only results worth pruning are listed ({@link worthPruning}): a prune rewrites the cache from the pruned result on, which costs
  *   the write price on everything after it, against the read price it saves on each later request ({@link PRUNE_HORIZON_REQUESTS},
  *   the model's own cache prices). On 2026-12-07 (edge_emule) prunes of 1-4k tokens each rewrote ~200k cached tokens.
@@ -31,8 +35,6 @@ import { CONTEXT_TOOL } from "./mode.js";
 
 /** `customType` of the request-local note (never persisted). */
 export const MODEL_CONTEXT_NOTE_TYPE = "orche-context";
-/** Share of the limit from which the note and the tool appear (0.8: at 80% of the limit). */
-export const NOTICE_SHARE = 0.8;
 /** Earlier tool results listed in the note (largest first). */
 export const LISTED_ENTRIES = 12;
 /** Tool results shorter than this are not listed (pruning them saves little). */
@@ -43,10 +45,8 @@ export const MAX_EDITS = 50;
 export const MAX_KEEP_CHARS = 2_000;
 /** Start of every replacement: marks a result as pruned (not listed again, not prunable again). */
 export const PRUNED_MARK = "[pruned by you with context_prune";
-/** Requests from one note to the next at the notice level (at least 2: never a note on two requests in a row). */
-export const NOTE_EVERY = 8;
-/** Requests from one note to the next above the limit (at least 2). */
-export const NOTE_EVERY_OVER = 3;
+/** Requests from one note to the next while it applies (at least 2: never a note on two requests in a row). */
+export const NOTE_EVERY = 3;
 /** Rough characters per token for the saved-size estimate. */
 const CHARS_PER_TOKEN = 4;
 /**
@@ -171,21 +171,21 @@ export interface UsageView { tokens: number; contextWindow: number; limit: numbe
 const k = (tokens: number) => `${Math.round(tokens / 100) / 10}k`;
 
 /**
- * The request-local note: usage, the limit and the largest results worth pruning ({@link worthPruning} at `prices`). Undefined
- * below the notice level. Above the limit it asks to prune first only when something is worth it.
+ * The request-local note: usage, the limit and the largest results worth pruning ({@link worthPruning} at `prices`), asking to
+ * prune them in one call. Undefined at or below the limit, and above it when nothing is worth pruning (a note without anything to
+ * do would only cost the reasoning of the turn that reads it).
  */
 export function contextNote(usage: UsageView, entries: readonly PrunableEntry[], prices: CachePrices = DEFAULT_CACHE_PRICES): string | undefined {
-  if (usage.tokens < usage.limit * NOTICE_SHARE) return undefined;
-  const over = usage.tokens > usage.limit;
+  if (usage.tokens <= usage.limit) return undefined;
   const listed = [...entries].filter(entry => entry.chars >= MIN_LISTED_CHARS && worthPruning(entry, prices)).sort((a, b) => b.chars - a.chars).slice(0, LISTED_ENTRIES);
+  if (!listed.length) return undefined;
   const percent = Math.round(usage.tokens / usage.contextWindow * 100);
   return [
-    `[orche context] Your context is ${k(usage.tokens)} tokens (${percent}% of ${k(usage.contextWindow)}); your limit is ${k(usage.limit)}. ${over
-      ? listed.length ? "You are over it: before your next step, prune what you no longer need of the results listed below with context_prune." : "You are over it, but no earlier tool result is worth pruning now; go on with your task."
-      : "You manage your own context: when a listed tool result is no longer needed, prune it with context_prune."} Nothing is summarized for you.`,
+    `[orche context] Your context is ${k(usage.tokens)} tokens (${percent}% of ${k(usage.contextWindow)}); your limit is ${k(usage.limit)}. You are over it: before your next step, prune what you no longer need of the results listed below, all in one context_prune call. Nothing is summarized for you.`,
     "context_prune replaces an earlier tool result with what you still need of it (`keep`), from your next request on; your own messages and the user's stay. Keep what the current task still needs: requirements, decisions, exact errors, paths and line numbers.",
-    "A prune rewrites your cached context from the pruned result on, so only results whose pruning saves more than that costs are listed (recent large ones; older ones rarely pay). Prune only listed ids.",
-    ...listed.length ? ["Earlier tool results worth pruning, largest first (id · call · size):", ...listed.map(entry => `- ${entry.id} · ${entry.label} · ${k(Math.ceil(entry.chars / CHARS_PER_TOKEN))} tokens`)] : ["No earlier tool result is worth pruning now."],
+    "Each prune rewrites your cached context from the pruned result on, and your earlier reasoning after that result is no longer sent, so prune once, in a single call, and only listed ids (results whose pruning saves more than it costs: recent large ones).",
+    "Earlier tool results worth pruning, largest first (id · call · size):",
+    ...listed.map(entry => `- ${entry.id} · ${entry.label} · ${k(Math.ceil(entry.chars / CHARS_PER_TOKEN))} tokens`),
   ].join("\n");
 }
 
@@ -195,19 +195,13 @@ export function prunedContent(entry: PrunableEntry, keep: string | undefined): {
   return [{ type: "text", text: `${PRUNED_MARK}: ${entry.label}, ${k(Math.ceil(entry.chars / CHARS_PER_TOKEN))} tokens${kept ? `; kept: ${kept}` : "; nothing kept"}]` }];
 }
 
-/** The last request that carried a note: its request number and whether it was above the limit. */
-export interface LastNote { request: number; over: boolean }
-
 /**
- * Whether request number `request` (at or above the notice level) gets the note: never right after a note request (the cache
- * chain needs a note-free request between two notes, see the header), the first time, when the limit is newly crossed, and then
- * every {@link NOTE_EVERY} ({@link NOTE_EVERY_OVER} above the limit) requests.
+ * Whether request number `request` (above the limit, with results worth pruning) gets the note, given the request number of the
+ * last note: the first time, then every {@link NOTE_EVERY} requests, never right after a note request (the cache chain needs a
+ * note-free request between two notes, see the header).
  */
-export function noteDue(request: number, over: boolean, last: LastNote | undefined): boolean {
-  if (!last) return true;
-  const since = request - last.request;
-  if (since < 2) return false;
-  return (over && !last.over) || since >= (over ? NOTE_EVERY_OVER : NOTE_EVERY);
+export function noteDue(request: number, last: number | undefined): boolean {
+  return last === undefined || request - last >= Math.max(2, NOTE_EVERY);
 }
 
 export interface ContextEditDraft { type: "context_edit"; targetId: string; replacement: { content: { type: "text"; text: string }[] } }
@@ -221,14 +215,15 @@ export interface ModelContextHooks {
 }
 
 /**
- * The tool, its queue and the hooks: `turn_end` appends the queued edits, `context` adds the note, and the tool is activated once
- * the note first applies (it stays declared afterwards, so later requests keep their cached prefix).
+ * The tool, its queue and the hooks: `turn_end` appends the queued edits, `context` adds the note, and the tool is declared from
+ * the session start on whenever the model manages main's context (never mid-run, so earlier thinking blocks and the cached prefix
+ * stay valid).
  */
 export class ModelContext {
   private readonly pending = new Map<string, ContextEditDraft>();
   /** Requests that asked for the note so far (one `context` event each) and the last one that got it ({@link noteDue}). */
   private requests = 0;
-  private lastNote: LastNote | undefined;
+  private lastNote: number | undefined;
   /** Edits appended so far in this runtime (status, tests). */
   appended = 0;
   constructor(private readonly hooks: ModelContextHooks) {}
@@ -247,9 +242,9 @@ export class ModelContext {
     return {
       name: CONTEXT_TOOL,
       label: "context prune",
-      description: "Prune earlier tool results you no longer need from your context (by entry id from the [orche context] note): each is replaced by what you keep of it, from your next request on. The transcript keeps the original.",
+      description: "Prune earlier tool results you no longer need from your context (by entry id from the [orche context] note): each is replaced by what you keep of it, from your next request on. The transcript keeps the original. Prune only when the note asks, all listed results in one call.",
       parameters: contextPruneParameters,
-      // Declared only from the notice level on (activate below); never part of a lean request before.
+      // Off in Pi's default set; activate below declares it at the session start when the model manages main's context.
       defaultActive: false,
       executionMode: "sequential",
       execute: async (_id, params, _signal, _onUpdate, ctx) => {
@@ -277,10 +272,12 @@ export class ModelContext {
     } as ToolDefinition;
   }
 
-  /** Declares the tool once the note applies (also when the session starts above the notice level). */
-  activate(pi: Api, ctx: Pick<ExtensionContext, "getContextUsage">): void {
-    const usage = this.usage(ctx);
-    if (!usage || usage.tokens < usage.limit * NOTICE_SHARE) return;
+  /**
+   * Declares the tool whenever the model manages main's context: at the session start (index.ts, after the mode's tool set) and
+   * after a turn in which the mode became direct. Declaring it later, when the context first grew, changed the tool list mid-run.
+   */
+  activate(pi: Api): void {
+    if (!this.hooks.enabled()) return;
     const active = pi.getActiveTools();
     if (active.includes(CONTEXT_TOOL) || !pi.getAllTools().some(tool => tool.name === CONTEXT_TOOL)) return;
     pi.setActiveTools([...active, CONTEXT_TOOL]);
@@ -293,13 +290,12 @@ export class ModelContext {
   note(pi: Pick<ExtensionAPI, "getActiveTools">, ctx: Pick<ExtensionContext, "getContextUsage" | "sessionManager"> & Partial<Pick<ExtensionContext, "model">>): string | undefined {
     const request = ++this.requests;
     const usage = this.usage(ctx);
-    if (!usage || !pi.getActiveTools().includes(CONTEXT_TOOL) || usage.tokens < usage.limit * NOTICE_SHARE) return undefined;
-    const over = usage.tokens > usage.limit;
-    if (!noteDue(request, over, this.lastNote)) return undefined;
+    if (!usage || !pi.getActiveTools().includes(CONTEXT_TOOL) || usage.tokens <= usage.limit) return undefined;
+    if (!noteDue(request, this.lastNote)) return undefined;
     let entries: PrunableEntry[] = [];
     try { entries = prunableEntries(ctx.sessionManager.buildSessionProjection() as unknown as ProjectionLike, new Set(this.pending.keys())); } catch { entries = []; }
     const note = contextNote(usage, entries, cachePrices(ctx.model));
-    if (note) this.lastNote = { request, over };
+    if (note) this.lastNote = request;
     return note;
   }
 
@@ -307,12 +303,12 @@ export class ModelContext {
     // index.ts activates the tool at the end of its own session_start, once the mode and settings are known.
     pi.on("session_start", () => { this.pending.clear(); this.lastNote = undefined; });
     pi.on("session_shutdown", () => { this.pending.clear(); this.lastNote = undefined; });
-    // After Pi persisted the turn: the queued edits as boundary drafts behind the other handlers' proposals; then the tool for the
-    // next request once the usage reached the notice level.
-    pi.on("turn_end", (event, ctx) => {
+    // After Pi persisted the turn: the queued edits as boundary drafts behind the other handlers' proposals; then the tool, if the
+    // mode became direct during the turn (otherwise it is declared since the session start already).
+    pi.on("turn_end", event => {
       const drafts = [...this.pending.values()];
       this.pending.clear();
-      this.activate(pi, ctx);
+      this.activate(pi);
       if (!drafts.length) return undefined;
       this.appended += drafts.length;
       return { entries: [...event.entries, ...drafts] };
