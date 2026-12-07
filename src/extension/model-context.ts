@@ -14,6 +14,9 @@
  *   never read again. A later request reads the entry of the last request without a note, found within the provider's ~20-block
  *   lookback. A note on every request left no such entry: on 2026-12-07 (edge_emule, bts/claude-opus-5-5 over CLIProxyAPI, ~237k
  *   context above the limit) each of 18 requests in a row read only the system prompt and rewrote the whole conversation.
+ * - Only results worth pruning are listed ({@link worthPruning}): a prune rewrites the cache from the pruned result on, which costs
+ *   the write price on everything after it, against the read price it saves on each later request ({@link PRUNE_HORIZON_REQUESTS},
+ *   the model's own cache prices). On 2026-12-07 (edge_emule) prunes of 1-4k tokens each rewrote ~200k cached tokens.
  * - `context_prune` takes entry ids and a short note of what to keep. It replaces only the CONTENT of earlier tool results (never
  *   assistant messages or user input), so every tool call keeps its result and the conversation stays valid for the provider. The
  *   edits are queued and appended at the end of the turn (`turn_end` boundary drafts, after Pi persisted the turn), so they apply
@@ -46,6 +49,37 @@ export const NOTE_EVERY = 8;
 export const NOTE_EVERY_OVER = 3;
 /** Rough characters per token for the saved-size estimate. */
 const CHARS_PER_TOKEN = 4;
+/**
+ * Requests after a prune over which its savings are counted ({@link worthPruning}). Conservative: the rest of a session is usually
+ * longer, but a later prune, compaction or model switch rewrites the cache anyway.
+ */
+export const PRUNE_HORIZON_REQUESTS = 20;
+/** Cache prices relative to the input price; Anthropic's 5-minute tier when the model has no prices. */
+export interface CachePrices { read: number; write: number }
+export const DEFAULT_CACHE_PRICES: Readonly<CachePrices> = Object.freeze({ read: 0.1, write: 1.25 });
+
+/** The model's cache read and write prices relative to its input price (Pi's `cost`), or the defaults without prices. */
+export function cachePrices(model: { cost?: { input?: number; cacheRead?: number; cacheWrite?: number } } | undefined): CachePrices {
+  const cost = model?.cost;
+  if (!cost?.input || cost.input <= 0) return { ...DEFAULT_CACHE_PRICES };
+  const read = (cost.cacheRead ?? 0) > 0 ? cost.cacheRead! / cost.input : 1;
+  // A provider without a write price bills the rewritten tokens as input.
+  const write = (cost.cacheWrite ?? 0) > 0 ? cost.cacheWrite! / cost.input : 1;
+  return { read, write };
+}
+
+/**
+ * Whether pruning a result pays for itself (docs/direct-mode.md "Context"). A prune rewrites the cache from the pruned result to
+ * the end: the next request writes those `charsFrom - chars` characters at the write price instead of reading `charsFrom` at the
+ * read price. It saves `chars` at the read price on each later request, counted over {@link PRUNE_HORIZON_REQUESTS}. So an old
+ * result with a long conversation after it rarely pays, a recent large one does. Every entry that passes on its own also passes
+ * in any batch with others (the earliest decides the rewrite, and the savings add up).
+ */
+export function worthPruning(entry: Pick<PrunableEntry, "chars" | "charsFrom">, prices: CachePrices = DEFAULT_CACHE_PRICES): boolean {
+  const premium = prices.write - prices.read;
+  if (premium <= 0) return true;
+  return entry.chars * (PRUNE_HORIZON_REQUESTS * prices.read + prices.write) >= entry.charsFrom * premium;
+}
 
 export const contextPruneParameters = Type.Object({
   prune: Type.Array(Type.Object({
@@ -62,6 +96,8 @@ export interface PrunableEntry {
   label: string;
   /** Characters of its text content (images count {@link IMAGE_CHARS} each). */
   chars: number;
+  /** Characters from it to the end of the context (itself and every later message): what a prune of it rewrites in the cache. */
+  charsFrom: number;
 }
 /** What an image in a tool result counts as for the size estimate. */
 const IMAGE_CHARS = 6_000;
@@ -75,6 +111,17 @@ const contentChars = (content: unknown): number => {
   if (!Array.isArray(content)) return 0;
   let chars = 0;
   for (const block of content as { type?: string; text?: string }[]) chars += block.type === "image" ? IMAGE_CHARS : typeof block.text === "string" ? block.text.length : 0;
+  return chars;
+};
+/** Characters of any message for the rewrite estimate: text, thinking, tool calls (name and arguments) and images. */
+const messageChars = (message: MessageLike): number => {
+  if (!Array.isArray(message.content)) return contentChars(message.content);
+  let chars = 0;
+  for (const block of message.content as { type?: string; text?: string; thinking?: string; name?: string; arguments?: unknown }[]) {
+    if (block.type === "thinking") chars += block.thinking?.length ?? 0;
+    else if (block.type === "toolCall") chars += (block.name?.length ?? 0) + (JSON.stringify(block.arguments ?? {})?.length ?? 0);
+    else chars += contentChars([block]);
+  }
   return chars;
 };
 const contentText = (content: unknown): string => typeof content === "string" ? content
@@ -104,7 +151,10 @@ export function prunableEntries(projection: ProjectionLike, protect: ReadonlySet
     }
   }
   const entries: PrunableEntry[] = [];
-  for (const projected of projection.entries) {
+  // Characters from each projected entry to the end (suffix sums), for the rewrite a prune causes.
+  const from: number[] = new Array(projection.entries.length + 1).fill(0);
+  for (let i = projection.entries.length - 1; i >= 0; i--) from[i] = from[i + 1]! + projection.entries[i]!.messages.reduce((sum, message) => sum + messageChars(message), 0);
+  for (const [index, projected] of projection.entries.entries()) {
     const entry = projected.sourceEntry;
     if (entry.type !== "message" || protect.has(entry.id)) continue;
     const message = projected.messages[0];
@@ -112,7 +162,7 @@ export function prunableEntries(projection: ProjectionLike, protect: ReadonlySet
     if (contentText(message.content).startsWith(PRUNED_MARK)) continue;
     const call = message.toolCallId ? calls.get(message.toolCallId) : undefined;
     const toolName = message.toolName ?? call?.name ?? "tool";
-    entries.push({ id: entry.id, toolName, label: callLabel(toolName, call?.args), chars: contentChars(message.content) });
+    entries.push({ id: entry.id, toolName, label: callLabel(toolName, call?.args), chars: contentChars(message.content), charsFrom: from[index]! });
   }
   return entries;
 }
@@ -120,18 +170,22 @@ export function prunableEntries(projection: ProjectionLike, protect: ReadonlySet
 export interface UsageView { tokens: number; contextWindow: number; limit: number }
 const k = (tokens: number) => `${Math.round(tokens / 100) / 10}k`;
 
-/** The request-local note: usage, the limit and the largest prunable results. Undefined below the notice level. */
-export function contextNote(usage: UsageView, entries: readonly PrunableEntry[]): string | undefined {
+/**
+ * The request-local note: usage, the limit and the largest results worth pruning ({@link worthPruning} at `prices`). Undefined
+ * below the notice level. Above the limit it asks to prune first only when something is worth it.
+ */
+export function contextNote(usage: UsageView, entries: readonly PrunableEntry[], prices: CachePrices = DEFAULT_CACHE_PRICES): string | undefined {
   if (usage.tokens < usage.limit * NOTICE_SHARE) return undefined;
   const over = usage.tokens > usage.limit;
-  const listed = [...entries].filter(entry => entry.chars >= MIN_LISTED_CHARS).sort((a, b) => b.chars - a.chars).slice(0, LISTED_ENTRIES);
+  const listed = [...entries].filter(entry => entry.chars >= MIN_LISTED_CHARS && worthPruning(entry, prices)).sort((a, b) => b.chars - a.chars).slice(0, LISTED_ENTRIES);
   const percent = Math.round(usage.tokens / usage.contextWindow * 100);
   return [
     `[orche context] Your context is ${k(usage.tokens)} tokens (${percent}% of ${k(usage.contextWindow)}); your limit is ${k(usage.limit)}. ${over
-      ? "You are over it: before your next step, prune what you no longer need with context_prune."
-      : "You manage your own context: when earlier tool output is no longer needed, prune it with context_prune."} Nothing is summarized for you.`,
+      ? listed.length ? "You are over it: before your next step, prune what you no longer need of the results listed below with context_prune." : "You are over it, but no earlier tool result is worth pruning now; go on with your task."
+      : "You manage your own context: when a listed tool result is no longer needed, prune it with context_prune."} Nothing is summarized for you.`,
     "context_prune replaces an earlier tool result with what you still need of it (`keep`), from your next request on; your own messages and the user's stay. Keep what the current task still needs: requirements, decisions, exact errors, paths and line numbers.",
-    ...listed.length ? ["Largest earlier tool results (id · call · size):", ...listed.map(entry => `- ${entry.id} · ${entry.label} · ${k(Math.ceil(entry.chars / CHARS_PER_TOKEN))} tokens`)] : ["No large earlier tool result is left to prune."],
+    "A prune rewrites your cached context from the pruned result on, so only results whose pruning saves more than that costs are listed (recent large ones; older ones rarely pay). Prune only listed ids.",
+    ...listed.length ? ["Earlier tool results worth pruning, largest first (id · call · size):", ...listed.map(entry => `- ${entry.id} · ${entry.label} · ${k(Math.ceil(entry.chars / CHARS_PER_TOKEN))} tokens`)] : ["No earlier tool result is worth pruning now."],
   ].join("\n");
 }
 
@@ -236,7 +290,7 @@ export class ModelContext {
    * The request-local note for this request, if any (index.ts `context` hook appends it after the messages; called once per
    * request). Spaced by {@link noteDue}, so the prompt cache keeps an entry later requests can read.
    */
-  note(pi: Pick<ExtensionAPI, "getActiveTools">, ctx: Pick<ExtensionContext, "getContextUsage" | "sessionManager">): string | undefined {
+  note(pi: Pick<ExtensionAPI, "getActiveTools">, ctx: Pick<ExtensionContext, "getContextUsage" | "sessionManager"> & Partial<Pick<ExtensionContext, "model">>): string | undefined {
     const request = ++this.requests;
     const usage = this.usage(ctx);
     if (!usage || !pi.getActiveTools().includes(CONTEXT_TOOL) || usage.tokens < usage.limit * NOTICE_SHARE) return undefined;
@@ -244,7 +298,7 @@ export class ModelContext {
     if (!noteDue(request, over, this.lastNote)) return undefined;
     let entries: PrunableEntry[] = [];
     try { entries = prunableEntries(ctx.sessionManager.buildSessionProjection() as unknown as ProjectionLike, new Set(this.pending.keys())); } catch { entries = []; }
-    const note = contextNote(usage, entries);
+    const note = contextNote(usage, entries, cachePrices(ctx.model));
     if (note) this.lastNote = { request, over };
     return note;
   }

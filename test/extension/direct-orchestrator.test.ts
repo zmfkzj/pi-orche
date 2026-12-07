@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage as reply, fauxProvider, type FauxResponseStep } from "@earendil-works/pi-ai";
-import { contextNote, ModelContext, MODEL_CONTEXT_NOTE_TYPE, NOTE_EVERY, NOTE_EVERY_OVER, NOTICE_SHARE, noteDue, prunableEntries, prunedContent, PRUNED_MARK } from "../../src/extension/model-context.js";
+import { cachePrices, contextNote, DEFAULT_CACHE_PRICES, ModelContext, MODEL_CONTEXT_NOTE_TYPE, NOTE_EVERY, NOTE_EVERY_OVER, NOTICE_SHARE, noteDue, PRUNE_HORIZON_REQUESTS, prunableEntries, prunedContent, PRUNED_MARK, worthPruning } from "../../src/extension/model-context.js";
 import { applyDirectTier, cliChoice } from "../../src/extension/main-model.js";
 import { CONTEXT_TOOL, MAIN_SPAWN_TOOL } from "../../src/extension/mode.js";
 import { createHarness, tool, type Harness } from "./harness.js";
@@ -40,7 +40,8 @@ describe("model-driven context: units", () => {
     ],
   };
   it("lists only model-visible, unpruned tool results with their call; protected (queued) ids are left out", () => {
-    expect(prunableEntries(projection)).toEqual([{ id: "r1", toolName: "bash", label: "bash npm test", chars: 8_000 }]);
+    const prunedText = `${PRUNED_MARK}: read src/x.ts, 1k tokens; nothing kept]`;
+    expect(prunableEntries(projection)).toEqual([{ id: "r1", toolName: "bash", label: "bash npm test", chars: 8_000, charsFrom: 8_000 + prunedText.length }]);
     expect(prunableEntries(projection, new Set(["r1"]))).toEqual([]);
   });
   it("the note: nothing below the notice level, usage and ids from it, a demand above the limit", () => {
@@ -48,10 +49,34 @@ describe("model-driven context: units", () => {
     expect(contextNote({ tokens: 30_000 * NOTICE_SHARE - 1, contextWindow: 200_000, limit: 30_000 }, listed)).toBeUndefined();
     const near = contextNote({ tokens: 25_000, contextWindow: 200_000, limit: 30_000 }, listed)!;
     expect(near).toContain("[orche context] Your context is 25k tokens (13% of 200k); your limit is 30k.");
+    expect(near).toContain("Earlier tool results worth pruning, largest first");
     expect(near).toContain("- r1 · bash npm test · 2k tokens");
     expect(near).not.toContain("You are over it");
     expect(contextNote({ tokens: 31_000, contextWindow: 200_000, limit: 30_000 }, listed)).toContain("You are over it: before your next step, prune");
     expect(prunedContent(listed[0]!, "3 tests fail in a.test.ts:12")).toEqual([{ type: "text", text: `${PRUNED_MARK}: bash npm test, 2k tokens; kept: 3 tests fail in a.test.ts:12]` }]);
+  });
+  it("only results worth pruning are listed: the rewrite from the result on against the reads it saves (2026-12-07 edge_emule)", () => {
+    // Pi's prices for bts/claude-opus-5-5 over CLIProxyAPI: input $4/M, cache read $0.2/M, cache write $8/M.
+    const opus = cachePrices({ cost: { input: 4, cacheRead: 0.2, cacheWrite: 8 } });
+    expect(opus).toEqual({ read: 0.05, write: 2 });
+    expect(cachePrices(undefined)).toEqual(DEFAULT_CACHE_PRICES);
+    expect(cachePrices({ cost: { input: 0, cacheRead: 0, cacheWrite: 0 } })).toEqual(DEFAULT_CACHE_PRICES); // subscription routes
+    expect(cachePrices({ cost: { input: 2, cacheRead: 0.5, cacheWrite: 0 } })).toEqual({ read: 0.25, write: 1 }); // writes billed as input
+    // The edge_emule prunes: 1-4k tokens with ~200k after them never pay; the large result just read does.
+    expect(worthPruning({ chars: 4_000 * 4, charsFrom: 200_000 * 4 }, opus)).toBe(false);
+    expect(worthPruning({ chars: 20_000 * 4, charsFrom: 22_000 * 4 }, opus)).toBe(true);
+    // The threshold: chars * (H * read + write) >= charsFrom * (write - read).
+    const share = (opus.write - opus.read) / (PRUNE_HORIZON_REQUESTS * opus.read + opus.write);
+    expect(worthPruning({ chars: Math.ceil(share * 100_000), charsFrom: 100_000 }, opus)).toBe(true);
+    expect(worthPruning({ chars: Math.floor(share * 100_000) - 1, charsFrom: 100_000 }, opus)).toBe(false);
+    // No cache premium (writes no dearer than reads): every prune pays.
+    expect(worthPruning({ chars: 1, charsFrom: 1_000_000 }, { read: 1, write: 1 })).toBe(true);
+    // Over the limit with nothing worth pruning: no demand to prune, nothing listed.
+    const old = [{ id: "r0", toolName: "bash", label: "bash ls", chars: 8_000, charsFrom: 800_000 }];
+    const over = contextNote({ tokens: 31_000, contextWindow: 200_000, limit: 30_000 }, old, opus)!;
+    expect(over).toContain("You are over it, but no earlier tool result is worth pruning now");
+    expect(over).not.toContain("- r0");
+    expect(over).toContain("No earlier tool result is worth pruning now.");
   });
   it("the note is spaced: never on two requests in a row, then every NOTE_EVERY (NOTE_EVERY_OVER above the limit), at once on crossing the limit", () => {
     expect(NOTE_EVERY).toBeGreaterThanOrEqual(2);

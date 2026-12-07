@@ -76,6 +76,13 @@ sees its context size after every turn and edits its own transcript. Direct appl
   is never read again; the next request reads the entry of the last note-free request (within the provider's ~20-block lookback).
   A note on every request left no such entry: on 2026-12-07 (edge_emule, `bts/claude-opus-5-5` over CLIProxyAPI, ~237k context
   above the limit) 18 requests in a row read only the ~13k-token system prompt from cache and rewrote ~230k tokens each.
+- Only results worth pruning are listed (`worthPruning`): a prune rewrites the cache from the pruned result to the end, so the next
+  request writes everything after it at the cache write price instead of reading it, while each later request reads the pruned
+  size less. A result is listed when `chars × (20 × read + write) ≥ charsFrom × (write − read)` (prices relative to input from the
+  model's Pi `cost`, Anthropic's 0.1 / 1.25 without prices; savings counted over 20 later requests). With the prices of
+  `bts/claude-opus-5-5` over CLIProxyAPI (read 0.05, write 2) a result must be about 65% of the context from it on, so in practice
+  a large result just read; of the 189 results pruned in the 2026-12-07 edge_emule session 8 pass. Above the limit with nothing
+  worth pruning the note says so and asks for nothing.
 - `context_prune({ prune: [{ id, keep? }] })` replaces the content of earlier tool results with `[pruned by you with context_prune: <call>,
   <size>; kept: <keep>]`. Only tool results (the bulk of a coding session, and the safe choice: every tool call keeps its result, the
   user's and the model's own messages stay). The edits are queued and appended as Pi `context_edit` entries at the end of the turn
