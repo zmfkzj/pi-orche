@@ -31,8 +31,8 @@ request; a longer task loses it.
 |---|---|
 | omitted, `true` | the defaults above |
 | `false` | all off: Pi's own warming alone, attached waits are never released for the cache |
-| `warming` | `true` (default): while main **waits on work**: an orche **background job** runs (attached or detached; queued jobs wait for it) or one of **main's own tool calls** runs (direct mode's long `bash` or `orche_spawn`, a blocking `orche_task`), every `cache_warming_decision` that Pi resolved to `stop` is returned as `warm`: a model **without prices** ("cache economics unavailable") and a priced model whose refresh Pi found below its $0.05 savings threshold alike. Prices are not faked: session cost totals stay what they were, and warms of priced models are billed. Between tool calls (main idle, or streaming its own response) Pi's decision stands. Pi's CacheWarmer warms for at most 60 minutes after main's last request, so a single tool call keeps the cache only up to that window plus one lifetime (1 h lifetime: about 114 minutes); only orche_task waits get a keepalive release beyond it. Pi only asks when its own warming is on (`cacheWarming` not `off`), the model declares a `promptCache` lifetime and the request can be replayed. |
-| `keepalive` | `"auto"` (default), `false`, or a fixed interval in minutes (`0 < n <= 1440`) for every model |
+| `warming` | `true` (default): while main **waits on work**: an orche **background job** runs (attached or detached; queued jobs wait for it) or one of **main's own tool calls** runs (direct mode's long `bash` or `orche_spawn`, a blocking `orche_task`), every `cache_warming_decision` that Pi resolved to `stop` is returned as `warm`: a model **without prices** ("cache economics unavailable") and a priced model whose refresh Pi found below its $0.05 savings threshold alike. Prices are not faked: session cost totals stay what they were, and warms of priced models are billed. Between tool calls (main idle, or streaming its own response) Pi's decision stands. Pi's CacheWarmer warms for at most 60 minutes after main's last request; beyond that the keeper (below) takes over. Pi only asks when its own warming is on (`cacheWarming` not `off`), the model declares a `promptCache` lifetime and the request can be replayed. |
+| `keepalive` | `"auto"` (default), `false`, or a fixed interval in minutes (`0 < n <= 1440`) for every model: the release of attached `orche_task` waits and the keeper's replays |
 | `assumedTtlMinutes` | `{ "<provider/id or id, * matches anything>": minutes }`: a cache lifetime to assume for models that declare no `promptCache`; the first matching key wins, so put `"*"` last to override the fallback for all of them. Used by `"auto"` only. Default: none. |
 | `fallbackTtlMinutes` | the lifetime assumed for a model with neither a `promptCache` nor a matching `assumedTtlMinutes` key (`"auto"` only): minutes, default **40** (a release every 36 minutes, from the Gemini measurement below), or `false` for no keepalive for such models |
 
@@ -45,6 +45,26 @@ one. If input for main is waiting at that moment (a steer or a woken session-bus
 that ends first returns its result to the call as before; a job that ends between the release and the re-attach delivers its result
 once as an `orche-task-result` message (exactly-once delivery is unchanged). Blocking calls (`wait:true`, print/JSON mode),
 `wait:false`, `/orche detach`, Esc, steers, peer notes, cancel and queued tasks behave as before.
+
+**Keeper (keepalive for main's own waits).** A wait that is not an attached `orche_task` cannot be released: direct mode's long
+`bash`, an `orche_spawn` round, a blocking `orche_task wait:true`, or a detached job while main is idle. For these the keeper
+(`MainCacheKeeper`, `replayPlan`) refreshes main's cache itself, with the same one-token replay Pi's CacheWarmer sends: it observes
+every `streamSimple` call of main's session on the model runtime behind `ctx.modelRegistry` (`observeMainRequests`; the agent loop,
+Pi's warms and its own), keeps main's last real request, and while main waits on work replays it (`getCacheWarmingRequestOptions`:
+one output token, no retries) when nothing else refreshed the cache in time. Each delay counts from the last refresh, so Pi's warms
+inside their 60-minute window come first and the keeper only fills in after it (or where Pi stopped):
+
+| situation | keeper's replay after the last refresh |
+|---|---|
+| `promptCache` lifetime declared | 90% of the lifetime (Pi's warm) + 60% of the rest, i.e. just after Pi's refresh deadline: **1 h → 57.6 min** (first at 111.6 min after main's request, after Pi's warm at 54), 5 min → 4.8 min; none with `warming: false` for a priced refresh Pi declines |
+| no `promptCache` | `assumedTtlMinutes` or `fallbackTtlMinutes` − margin (40 min → 36 min) |
+| `keepalive` a number | that interval |
+| `keepalive: false`, budget thinking (not replayable), `cacheRetention: "none"`, fallback `false` | none |
+
+A replay is skipped once the cache has expired (main's next request writes it anyway), after a model switch, and while main is idle
+with no job running. Each successful replay is recorded as a `cache_warm` usage entry with the note `orche keepalive` (Pi records its
+own warms the same way). With "auto" an attached `orche_task` is released (109 min for 1 h) before the keeper would replay (111.6 min),
+so the two do not double up.
 
 **`"auto"`** (`keepalivePlan`), from the current main model:
 

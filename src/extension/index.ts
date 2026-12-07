@@ -11,7 +11,7 @@ import { delegationRules, guardBusyToolCall, guardToolCall, isMainMode, MainMode
 import { contextWarning, DEFAULT_CONTEXT_WARNING, type ContextWarningSettings, type ContextWarningState } from "./context-warning.js";
 import { DEFAULT_MAIN_COMPACTION, MainCompaction, mainThreshold, type MainCompactionSettings } from "./main-compaction.js";
 import { MODEL_CONTEXT_NOTE_TYPE, ModelContext } from "./model-context.js";
-import { defaultMainCache, keepalivePlan, warmingOverride, type MainCacheSettings } from "./main-cache.js";
+import { defaultMainCache, keepalivePlan, MainCacheKeeper, observeMainRequests, warmingOverride, type MainCacheSettings } from "./main-cache.js";
 import { CONFIG_FILE, DEFAULT_SINGLE, loadOrcheConfigFile } from "./config.js";
 import { compactSpawnParametersFor, createSpawnTool, type SpawnContext } from "../orchestrator/spawn.js";
 import { DEFAULT_BASH_REVIEW, guardBashReview, registryAccess, type BashReviewSettings } from "./bash-review.js";
@@ -913,11 +913,33 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
     // Main's own tool calls that are running (direct mode's long bash and orche_spawn, a blocking orche_task): main sends no request
     // while one runs, so its cache is warmed then too. Cleared when the run settles, in case an aborted call never reported its end.
     const mainToolCalls = new Set<string>();
-    pi.on("tool_execution_start", event => { mainToolCalls.add(event.toolCallId); });
+    const mainWaiting = () => jobRunning() || mainToolCalls.size > 0;
+    // Keepalive beyond Pi's CacheWarmer (main-cache.ts MainCacheKeeper): while main waits on work, a one-token replay of its last
+    // request whenever nothing else refreshed the cache in time (Pi warms for 60 minutes after a real request only).
+    let keeperCtx: ExtensionContext | undefined;
+    const keeper = new MainCacheKeeper({
+      settings: () => mainCacheSettings,
+      active: mainWaiting,
+      currentModel: () => { try { return keeperCtx?.model; } catch { return undefined; } },
+      promptTokens: () => { try { return keeperCtx?.getContextUsage()?.tokens ?? 0; } catch { return 0; } },
+      stream: (model, context, requestOptions) => keeperCtx!.modelRegistry.streamSimple(model, context as never, requestOptions as never) as never,
+      warmed: message => { try { pi.appendUsage({ kind: "cache_warm", provider: message.provider, model: message.responseModel ?? message.model, usage: message.usage as never, note: "orche keepalive" }); } catch { /* recording is best effort */ } },
+    });
+    pi.on("session_start", (_event, ctx) => {
+      keeper.stop();
+      keeperCtx = ctx;
+      let sessionId: string | undefined;
+      try { sessionId = ctx.sessionManager.getSessionId(); } catch { sessionId = undefined; }
+      // Only main's own session requests (Pi gives compaction and summaries routing ids of their own).
+      observeMainRequests(ctx, (model, context, requestOptions) => {
+        if (sessionId && requestOptions?.sessionId === sessionId) keeper.observe(model, context, requestOptions);
+      });
+    });
+    pi.on("tool_execution_start", (event, ctx) => { mainToolCalls.add(event.toolCallId); keeperCtx = ctx; keeper.update(); });
     pi.on("tool_execution_end", event => { mainToolCalls.delete(event.toolCallId); });
     pi.on("agent_settled", () => { mainToolCalls.clear(); });
-    pi.on("session_shutdown", () => { mainToolCalls.clear(); });
-    pi.on("cache_warming_decision", event => warmingOverride(event, jobRunning() || mainToolCalls.size > 0, mainCacheSettings));
+    pi.on("session_shutdown", () => { mainToolCalls.clear(); keeper.stop(); });
+    pi.on("cache_warming_decision", event => warmingOverride(event, mainWaiting(), mainCacheSettings));
     // Every run main starts while idle (Pi 1.2.0+: user prompts and runs a triggerTurn message starts alike; older hosts: user
     // prompts only). Both kinds get the skill list and the delegation section of the mode in force, and the first takes the notice.
     pi.on("before_agent_start", event => {

@@ -14,12 +14,15 @@
  * - `keepalive` (default "auto"): an attached orche_task / orche_task_attach wait is released on schedule (detach reason
  *   `keepalive`) shortly before main's cache would expire, so main's next request (re-attaching) reads and refreshes the cache and
  *   starts a new CacheWarmer window. "auto" schedules it after what the CacheWarmer covers (or from an assumed lifetime for models
- *   that declare none); a number is a fixed interval.
+ *   that declare none); a number is a fixed interval. Waits that cannot be released (direct mode's bash, orche_spawn, a blocking
+ *   orche_task, a detached job while main is idle) get the keeper instead ({@link MainCacheKeeper}): a one-token replay of main's
+ *   last request, like Pi's own warms, after Pi's 60-minute window or wherever Pi stopped.
  */
 import {
   CACHE_WARMING_MAX_AGE_MS,
   evaluateCacheWarming,
   getCacheWarmingDelayMs,
+  getCacheWarmingRequestOptions,
   getPromptCacheTtlMs,
   isCacheWarmingReplayable,
   type Api,
@@ -198,4 +201,174 @@ export function keepalivePlan(inputs: KeepaliveInputs): KeepalivePlan | undefine
     if (economics?.economicsAvailable) return undefined;
   }
   return auto(ttlMs - marginMs(ttlMs), "ttl", ttlMs);
+}
+
+/** A `streamSimple` call's options as far as the keeper reads them (Pi's `ModelsSimpleStreamOptions`). */
+type RequestOptions = { maxTokens?: number; disableContinuation?: boolean; cacheRetention?: string; reasoning?: unknown; sessionId?: string } & Record<string, unknown>;
+
+/** One-token cache refreshes (Pi's CacheWarmer and the keeper alike) are sent with `getCacheWarmingRequestOptions`. */
+export const isCacheWarmRequest = (options: RequestOptions | undefined): boolean => options?.maxTokens === 1 && options.disableContinuation === true;
+
+export interface ReplayPlan {
+  /** Time from the last refresh of main's cache (its last request or warm) to the keeper's warm. */
+  delayMs: number;
+  /** The cache lifetime: a warm after it has passed would only write the cache afresh, so the keeper skips it. */
+  ttlMs: number;
+  basis: "configured" | "after-pi-warm" | "assumed-ttl" | "fallback-ttl";
+}
+
+/**
+ * When the keeper (MainCacheKeeper) refreshes main's cache with a one-token replay of its last request while main waits on work;
+ * undefined: never. Each delay counts from the last refresh, so Pi's own warms (which reset it) go first and the keeper only fills
+ * in where Pi stopped: past its 60-minute window, or a decision that stayed `stop`.
+ * - `keepalive: false`, a request that cannot be replayed (Anthropic budget thinking) or one without caching: none.
+ * - A configured number: that interval.
+ * - A declared `promptCache` lifetime: just after Pi's own refresh would have been too late (its warm at 90% of the lifetime plus
+ *   60% of the rest; 1 h: 57.6 min), unless `warming` is off and Pi stops a priced refresh for its economics.
+ * - No declared lifetime: `assumedTtlMinutes`, else `fallbackTtlMinutes` (none when `false`), minus the keepalive margin.
+ */
+export function replayPlan(inputs: { model: CacheModel; options: RequestOptions | undefined; settings: MainCacheSettings; promptTokens: number }): ReplayPlan | undefined {
+  const { model, options, settings } = inputs;
+  if (settings.keepalive === false || options?.cacheRetention === "none") return undefined;
+  if (!isCacheWarmingReplayable(model as Model<Api>, options as never)) return undefined;
+  let declared: number | undefined;
+  try { declared = getPromptCacheTtlMs(model as Model<Api>, options as never); } catch { declared = undefined; }
+  let ttlMs = declared;
+  let basis: ReplayPlan["basis"] = "after-pi-warm";
+  if (ttlMs === undefined) {
+    const assumed = assumedTtlMs(model, settings);
+    if (assumed !== undefined) { ttlMs = assumed; basis = "assumed-ttl"; }
+    else if (settings.fallbackTtlMinutes !== false) { ttlMs = settings.fallbackTtlMinutes * 60_000; basis = "fallback-ttl"; }
+    else return undefined;
+  }
+  if (typeof settings.keepalive === "number") return { delayMs: Math.round(settings.keepalive * 60_000), ttlMs, basis: "configured" };
+  if (declared === undefined) return { delayMs: ttlMs - marginMs(ttlMs), ttlMs, basis };
+  if (!settings.warming) {
+    let economics: ReturnType<typeof evaluateCacheWarming> | undefined;
+    try { economics = evaluateCacheWarming(model as Model<Api>, Math.max(0, inputs.promptTokens), "streaming"); } catch { economics = undefined; }
+    if (economics?.economicsAvailable && economics.action === "stop") return undefined;
+  }
+  const piDelay = getCacheWarmingDelayMs(declared);
+  if (piDelay === undefined) return undefined;
+  return { delayMs: piDelay + Math.floor((declared - piDelay) * 0.6), ttlMs, basis };
+}
+
+type StreamResult = { stopReason?: string; provider: string; model: string; responseModel?: string; usage: unknown };
+
+export interface MainCacheKeeperDeps {
+  settings: () => MainCacheSettings;
+  /** Whether main waits on work now: one of its tool calls runs (direct mode's bash, orche_spawn, an attached orche_task) or an orche job. */
+  active: () => boolean;
+  /** Main's current model: a replay is skipped once the model changed. */
+  currentModel: () => Pick<Model<Api>, "provider" | "id"> | undefined;
+  /** Main's last prompt size in tokens (Pi's economics when `warming` is off). */
+  promptTokens: () => number;
+  /** Main's model runtime `streamSimple` (the observed one: the keeper's own warm is seen as a refresh). */
+  stream: (model: Model<Api>, context: unknown, options: Record<string, unknown>) => { result(): Promise<StreamResult> };
+  /** A successful warm, to record its usage. */
+  warmed: (message: StreamResult) => void;
+  now?: () => number;
+}
+
+/**
+ * Keepalive for main's own waits (docs/main-cache.md "Keeper"): main's prompt cache beyond Pi's CacheWarmer. Pi refreshes main's
+ * cache for at most 60 minutes after main's last real request, so a tool call that keeps main waiting longer (a long bash, an
+ * orche_spawn round, an attached orche_task between keepalive releases) let the cache expire. The keeper observes every request of
+ * main's session ({@link observe}: the real ones it may replay, the warms that refresh it) and, while main waits on work, sends the
+ * same one-token replay Pi's CacheWarmer would ({@link replayPlan}): only when nothing else refreshed the cache in time.
+ */
+export class MainCacheKeeper {
+  private last: { model: Model<Api>; context: unknown; options: RequestOptions | undefined; refreshedAt: number } | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private controller: AbortController | undefined;
+  constructor(private readonly deps: MainCacheKeeperDeps) {}
+
+  private now(): number { return this.deps.now?.() ?? Date.now(); }
+
+  /** A `streamSimple` call of main's session: a real request becomes the one to replay, a warm (Pi's or ours) refreshes it. */
+  observe(model: Model<Api>, context: unknown, options: RequestOptions | undefined): void {
+    if (isCacheWarmRequest(options)) {
+      if (this.last) this.last.refreshedAt = this.now();
+    } else {
+      this.controller?.abort();
+      this.controller = undefined;
+      this.last = { model, context, options, refreshedAt: this.now() };
+    }
+    this.update();
+  }
+
+  /** (Re)schedule the next replay from the last refresh; call when main starts waiting (a tool call starts). */
+  update(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+    const last = this.last;
+    if (!last || !this.deps.active()) return;
+    const plan = this.plan(last);
+    if (!plan) return;
+    this.timer = setTimeout(() => void this.fire(last, plan), Math.max(0, last.refreshedAt + plan.delayMs - this.now()));
+    this.timer.unref?.();
+  }
+
+  /** The replay plan of the request being kept (tests, /orche status). */
+  plan(last = this.last): ReplayPlan | undefined {
+    if (!last) return undefined;
+    try { return replayPlan({ model: last.model, options: last.options, settings: this.deps.settings(), promptTokens: this.deps.promptTokens() }); } catch { return undefined; }
+  }
+
+  private async fire(last: NonNullable<MainCacheKeeper["last"]>, plan: ReplayPlan): Promise<void> {
+    this.timer = undefined;
+    if (this.last !== last || !this.deps.active()) return;
+    // The cache was refreshed meanwhile (a warm the timer did not see yet): wait from that refresh instead.
+    if (this.now() < last.refreshedAt + plan.delayMs) { this.update(); return; }
+    // Expired already: a replay would only write it afresh, which main's next request does anyway.
+    if (this.now() >= last.refreshedAt + plan.ttlMs) return;
+    const current = this.deps.currentModel();
+    if (!current || current.provider !== last.model.provider || current.id !== last.model.id) return;
+    const controller = new AbortController();
+    this.controller = controller;
+    last.refreshedAt = this.now();
+    try {
+      const message = await this.deps.stream(last.model, last.context, getCacheWarmingRequestOptions((last.options ?? {}) as never, controller.signal) as Record<string, unknown>).result();
+      if (this.last === last && message.stopReason !== "error" && message.stopReason !== "aborted") this.deps.warmed(message);
+    } catch {
+      // Best effort, like Pi's own warms: never affects main's run.
+    }
+    if (this.controller === controller) this.controller = undefined;
+    if (this.last === last) this.update();
+  }
+
+  /** Forget the request (session end, a new session). */
+  stop(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+    this.controller?.abort();
+    this.controller = undefined;
+    this.last = undefined;
+  }
+}
+
+type Observer = (model: Model<Api>, context: unknown, options: RequestOptions | undefined) => void;
+const OBSERVER_SLOT = Symbol.for("pi-orche.main-cache.observer");
+
+/**
+ * Sees every `streamSimple` call of main's model runtime: Pi's agent loop, its CacheWarmer and extensions all stream through the
+ * runtime behind `ctx.modelRegistry` (Pi builds that registry on the session's runtime). The runtime is wrapped once; a later call
+ * (a new session, /reload) only replaces the observer. False when this Pi does not expose the runtime (no keeper then).
+ */
+export function observeMainRequests(ctx: { modelRegistry: unknown }, observer: Observer): boolean {
+  const runtime = (ctx.modelRegistry as { runtime?: Record<string | symbol, unknown> } | undefined)?.runtime;
+  if (!runtime || typeof runtime.streamSimple !== "function") return false;
+  let slot = runtime[OBSERVER_SLOT] as { observer: Observer } | undefined;
+  if (!slot) {
+    slot = { observer };
+    const original = (runtime.streamSimple as (...args: unknown[]) => unknown).bind(runtime);
+    const held = slot;
+    runtime.streamSimple = (model: Model<Api>, context: unknown, options: RequestOptions | undefined) => {
+      try { held.observer(model, context, options); } catch { /* observing never affects the request */ }
+      return original(model, context, options);
+    };
+    runtime[OBSERVER_SLOT] = slot;
+  }
+  slot.observer = observer;
+  return true;
 }

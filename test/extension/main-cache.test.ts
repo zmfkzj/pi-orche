@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { DEFAULT_FALLBACK_TTL_MINUTES, DEFAULT_MAIN_CACHE, keepalivePlan, MIN_AUTO_KEEPALIVE_MS, parseMainCacheConfig, warmingOverride, type KeepaliveInputs, type MainCacheSettings } from "../../src/extension/main-cache.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_FALLBACK_TTL_MINUTES, DEFAULT_MAIN_CACHE, isCacheWarmRequest, keepalivePlan, MainCacheKeeper, observeMainRequests, replayPlan, MIN_AUTO_KEEPALIVE_MS, parseMainCacheConfig, warmingOverride, type KeepaliveInputs, type MainCacheSettings } from "../../src/extension/main-cache.js";
 import { loadOrcheConfigFile } from "../../src/extension/config.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -123,5 +123,112 @@ describe("keepalive plan", () => {
     expect(plan({ model: gemini, settings: settings({ keepalive: 30 }) })).toEqual({ delayMs: 30 * MIN, basis: "configured" });
     expect(plan({ settings: settings({ keepalive: false }) })).toBeUndefined();
     expect(plan({ model: undefined })).toBeUndefined();
+  });
+});
+
+describe("replay plan (keeper)", () => {
+  const replay = (over: Partial<Parameters<typeof replayPlan>[0]>) => replayPlan({ model: claude(), options: { cacheRetention: "long", reasoning: "high" }, settings: settings(), promptTokens: 200_000, ...over });
+  it("a declared lifetime: just after Pi's own refresh deadline, from the last refresh (1 h: 57.6 min; 5 min: 4.8 min)", () => {
+    expect(replay({})).toEqual({ delayMs: 54 * MIN + 0.6 * 6 * MIN, ttlMs: 60 * MIN, basis: "after-pi-warm" });
+    expect(replay({ model: claude(opus, { short: 300 }), options: {} })).toEqual({ delayMs: 270_000 + 18_000, ttlMs: 5 * MIN, basis: "after-pi-warm" });
+  });
+  it("no declared lifetime: assumed, else the fallback minus the margin; a configured number as it is", () => {
+    expect(replay({ model: gemini, options: {} })).toEqual({ delayMs: 36 * MIN, ttlMs: 40 * MIN, basis: "fallback-ttl" });
+    expect(replay({ model: gemini, options: {}, settings: settings({ assumedTtlMinutes: { "gemini-*": 20 } }) })).toEqual({ delayMs: 18 * MIN, ttlMs: 20 * MIN, basis: "assumed-ttl" });
+    expect(replay({ settings: settings({ keepalive: 30 }) })).toEqual({ delayMs: 30 * MIN, ttlMs: 60 * MIN, basis: "configured" });
+  });
+  it("none: keepalive off, caching off, budget thinking, fallback off, or warming off for a priced refresh Pi declines", () => {
+    expect(replay({ settings: settings({ keepalive: false }) })).toBeUndefined();
+    expect(replay({ options: { cacheRetention: "none" } })).toBeUndefined();
+    const budget = { provider: "anthropic", id: "claude-x", api: "anthropic-messages", cost: opus, promptCache: { short: 3600 } } as never;
+    expect(replay({ model: budget, options: { reasoning: "high" } })).toBeUndefined();
+    expect(replay({ model: gemini, options: {}, settings: settings({ fallbackTtlMinutes: false }) })).toBeUndefined();
+    expect(replay({ model: claude(opus), promptTokens: 2_000, settings: settings({ warming: false }) })).toBeUndefined();
+    expect(replay({ model: claude(opus), promptTokens: 2_000 })).toBeDefined();
+  });
+  it("recognises one-token warms", () => {
+    expect(isCacheWarmRequest({ maxTokens: 1, disableContinuation: true })).toBe(true);
+    expect(isCacheWarmRequest({ maxTokens: 1 })).toBe(false);
+    expect(isCacheWarmRequest(undefined)).toBe(false);
+  });
+});
+
+describe("MainCacheKeeper", () => {
+  afterEach(() => { vi.useRealTimers(); });
+  const model = claude() as unknown as { provider: string; id: string };
+  const setup = (over: { active?: () => boolean; settings?: MainCacheSettings; current?: () => unknown } = {}) => {
+    vi.useFakeTimers();
+    const sent: Record<string, unknown>[] = [];
+    const warmed: unknown[] = [];
+    let keeper!: MainCacheKeeper;
+    keeper = new MainCacheKeeper({
+      settings: () => over.settings ?? settings(),
+      active: over.active ?? (() => true),
+      currentModel: (over.current ?? (() => model)) as never,
+      promptTokens: () => 200_000,
+      // Like the observed runtime: the keeper's own warm is seen as a refresh.
+      stream: (m, context, options) => { sent.push(options); keeper.observe(m, context, options as never); return { result: async () => ({ stopReason: "length", provider: "cliproxyapi", model: "bts/claude-opus-5-5", usage: { input: 0 } }) }; },
+      warmed: message => warmed.push(message),
+    });
+    return { keeper, sent, warmed };
+  };
+  const real = { cacheRetention: "long", reasoning: "high", sessionId: "s" };
+
+  it("fills in after Pi's window: replays the last request with one output token every 57.6 minutes while main waits", async () => {
+    const { keeper, sent, warmed } = setup();
+    keeper.observe(model as never, { messages: [] }, real);
+    // Pi's own warm at 54 min resets the clock: the keeper stays quiet.
+    await vi.advanceTimersByTimeAsync(54 * MIN);
+    keeper.observe(model as never, { messages: [] }, { ...real, maxTokens: 1, disableContinuation: true });
+    await vi.advanceTimersByTimeAsync(57 * MIN);
+    expect(sent).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1 * MIN);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ maxTokens: 1, disableContinuation: true, maxRetries: 0, cacheRetention: "long", reasoning: "high" });
+    expect(warmed).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(58 * MIN);
+    expect(sent).toHaveLength(2);
+    // A new real request replaces the one kept and restarts the clock.
+    keeper.observe(model as never, { messages: [1] }, real);
+    await vi.advanceTimersByTimeAsync(57 * MIN);
+    expect(sent).toHaveLength(2);
+    keeper.stop();
+  });
+
+  it("does nothing while main is idle, after the model changed, or once the cache has expired", async () => {
+    let active = false;
+    const idle = setup({ active: () => active });
+    idle.keeper.observe(model as never, {}, real);
+    await vi.advanceTimersByTimeAsync(60 * MIN);
+    expect(idle.sent).toEqual([]);
+    // Waiting again after the lifetime: the entry is gone, nothing to keep.
+    active = true;
+    idle.keeper.update();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(idle.sent).toEqual([]);
+    idle.keeper.stop();
+    const switched = setup({ current: () => ({ provider: "other", id: "x" }) });
+    switched.keeper.observe(model as never, {}, real);
+    await vi.advanceTimersByTimeAsync(60 * MIN);
+    expect(switched.sent).toEqual([]);
+    switched.keeper.stop();
+  });
+});
+
+describe("observeMainRequests", () => {
+  it("wraps the registry's runtime once and passes every call through; a later call replaces the observer", () => {
+    const calls: unknown[] = [];
+    const runtime = { streamSimple: (...args: unknown[]) => { calls.push(args); return "stream"; } };
+    const ctx = { modelRegistry: { runtime } };
+    const seenA: unknown[] = [], seenB: unknown[] = [];
+    expect(observeMainRequests(ctx, (_m, _c, o) => seenA.push(o))).toBe(true);
+    const wrapped = runtime.streamSimple;
+    expect(observeMainRequests(ctx, (_m, _c, o) => seenB.push(o))).toBe(true);
+    expect(runtime.streamSimple).toBe(wrapped);
+    expect((runtime.streamSimple as (...args: unknown[]) => unknown)("m", "c", { sessionId: "s" })).toBe("stream");
+    expect(calls).toHaveLength(1);
+    expect(seenA).toEqual([]);
+    expect(seenB).toEqual([{ sessionId: "s" }]);
+    expect(observeMainRequests({ modelRegistry: {} }, () => undefined)).toBe(false);
   });
 });

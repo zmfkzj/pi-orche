@@ -89,6 +89,27 @@ describe("main's default bash timeout in a real Pi session", () => {
       expect(await decide()).toBe("stop");
     }
   }, 30_000);
+
+  it("keepalive: while main's own tool call runs, the keeper replays main's last request with one output token (configured interval) and records its usage", async () => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const holdExtension: ExtensionFactory = pi => {
+      pi.registerTool({ name: "hold", label: "hold", description: "Wait", parameters: Type.Object({}), execute: async () => { await held; return { content: [{ type: "text", text: "held" }], details: {} }; } });
+    };
+    const warms: { maxTokens?: number; messages: number }[] = [];
+    const warm: FauxResponseStep = (context, options) => { warms.push({ maxTokens: options?.maxTokens, messages: context.messages.filter(message => message.role !== "system").length }); return reply("w"); };
+    const h = await harness({ mainSteps: [tool("hold", {}), warm, reply("done")], orcheSteps: [], mainMode: "direct", extraExtensions: [holdExtension], mainCache: { keepalive: 0.01 } });
+    const run = h.session.prompt("wait");
+    await vi.waitFor(() => expect(warms).toHaveLength(1), { timeout: 10_000 });
+    release();
+    await run;
+    expect(h.session.getLastAssistantText()).toBe("done");
+    // The replay is the request that called hold (the user prompt only), capped at one token.
+    expect(warms[0]).toEqual({ maxTokens: 1, messages: 1 });
+    const usage = h.session.sessionManager.getEntries().filter(entry => entry.type === "usage");
+    expect(usage).toMatchObject([{ kind: "cache_warm", note: "orche keepalive" }]);
+  }, 30_000);
+
   it("a bash call without timeout is stopped at the configured default and says how to lift it", async () => {
     const h = await harness({ mainSteps: [tool("bash", { command: "sleep 20; echo unreached" }), reply("ok")], orcheSteps: [], mainMode: "direct", bashTimeout: { seconds: 1 } });
     const started = Date.now();
