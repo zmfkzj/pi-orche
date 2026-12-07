@@ -87,12 +87,20 @@ sees its context size after every turn and edits its own transcript. Direct appl
   `bts/claude-opus-5-5` over CLIProxyAPI (read 0.05, write 2) a result must be about 65% of the context from it on, so in practice
   a large result just read; of the 189 results pruned in the 2026-12-07 edge_emule session 8 pass. Above the limit with nothing
   worth pruning there is no note (it would only cost the reasoning of the turn that reads it).
+- Pruning must also be able to bring main back under the limit: every result worth pruning, minus about 400 characters each for
+  its replacement (`pruneReachesLimit`). When it cannot, there is no note either, and orche's ratio compaction compacts through
+  `ctx.compact()` as with `"api"` (`ModelContext.beyondPruning`, `MainCompactionHooks.modelDriven` → `"fallback"`; mid-run it
+  interrupts and continues the response the same way). On 2026-12-07 (edge_emule, after a reload) main was at ~400k against a
+  300k limit with only 0.4–1.8k-token results to prune: the model pruned one result at a time, 7 times in 4 minutes, without ever
+  getting under. When that compaction cannot run (Pi's `compaction.enabled: false`, a failed or cancelled attempt, or a summary
+  that left main above the limit) the user is told once to run `/compact` or start a new session. Right after a prune Pi's
+  estimate still counts the pruned results, so the check waits for the next response.
 - `context_prune({ prune: [{ id, keep? }] })` replaces the content of earlier tool results with `[pruned by you with context_prune: <call>,
   <size>; kept: <keep>]`. Only tool results (the bulk of a coding session, and the safe choice: every tool call keeps its result, the
   user's and the model's own messages stay). The edits are queued and appended as Pi `context_edit` entries at the end of the turn
   (`turn_end` boundary drafts, after Pi persisted it), so they apply from the next request; the raw transcript, UI and exports keep
   the original, and a reload or resume keeps the edits (Pi's projection).
-- orche's ratio compaction never calls `ctx.compact()` in direct with `"model"` (`checkMainCompaction` reason `model`); the delegating
+- Otherwise orche's ratio compaction never calls `ctx.compact()` in direct with `"model"` (`checkMainCompaction` reason `model`); the delegating
   modes keep compacting through the API as before. `"api"` restores that for direct too; `mainCompaction.enabled: false` turns both off.
   Pi's own auto-compaction (`settings.json` `compaction`) is separate: turn it off (`compaction.enabled: false`) so that it does not
   summarize before the model prunes. Pi's overflow recovery is unchanged.

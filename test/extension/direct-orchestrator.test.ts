@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage as reply, fauxProvider, type FauxResponseStep } from "@earendil-works/pi-ai";
-import { cachePrices, contextNote, DEFAULT_CACHE_PRICES, ModelContext, MODEL_CONTEXT_NOTE_TYPE, NOTE_EVERY, noteDue, PRUNE_HORIZON_REQUESTS, prunableEntries, prunedContent, PRUNED_MARK, worthPruning } from "../../src/extension/model-context.js";
+import { cachePrices, contextNote, DEFAULT_CACHE_PRICES, ModelContext, MODEL_CONTEXT_NOTE_TYPE, NOTE_EVERY, noteDue, PRUNE_HORIZON_REQUESTS, prunableEntries, prunedContent, PRUNED_MARK, pruneReachesLimit, pruneSavings, REPLACEMENT_CHARS, worthPruning } from "../../src/extension/model-context.js";
 import { applyDirectTier, cliChoice } from "../../src/extension/main-model.js";
 import { CONTEXT_TOOL, MAIN_SPAWN_TOOL } from "../../src/extension/mode.js";
 import { createHarness, tool, type Harness } from "./harness.js";
@@ -75,6 +75,36 @@ describe("model-driven context: units", () => {
     // Over the limit with nothing worth pruning: no note at all (it would only cost the reading turn's reasoning).
     const old = [{ id: "r0", toolName: "bash", label: "bash ls", chars: 8_000, charsFrom: 800_000 }];
     expect(contextNote({ tokens: 31_000, contextWindow: 200_000, limit: 30_000 }, old, opus)).toBeUndefined();
+  });
+  it("pruning that cannot reach the limit: no note, and beyondPruning hands main to compaction (2026-12-07 edge_emule: ~400k against 300k)", () => {
+    const listed = prunableEntries(projection);
+    expect(pruneSavings(listed)).toBe((8_000 - REPLACEMENT_CHARS) / 4);
+    expect(pruneReachesLimit({ tokens: 25_000, contextWindow: 200_000, limit: 30_000 }, [])).toBe(true);
+    expect(pruneReachesLimit({ tokens: 31_000, contextWindow: 200_000, limit: 30_000 }, listed)).toBe(true);
+    expect(pruneReachesLimit({ tokens: 40_000, contextWindow: 200_000, limit: 30_000 }, listed)).toBe(false);
+    expect(contextNote({ tokens: 40_000, contextWindow: 200_000, limit: 30_000 }, listed)).toBeUndefined();
+    let tokens = 40_000;
+    let enabled = true;
+    const mc = new ModelContext({ enabled: () => enabled, limit: () => 30_000 });
+    const ctx = { getContextUsage: () => ({ tokens, contextWindow: 200_000 }), sessionManager: { buildSessionProjection: () => projection } } as unknown as Parameters<ModelContext["note"]>[1];
+    expect(mc.note({ getActiveTools: () => [CONTEXT_TOOL] }, ctx)).toBeUndefined();
+    expect(mc.beyondPruning(ctx)).toBe(true);
+    tokens = 31_000;
+    expect(mc.beyondPruning(ctx)).toBe(false);
+    tokens = 25_000;
+    expect(mc.beyondPruning(ctx)).toBe(false);
+    tokens = 40_000;
+    enabled = false;
+    expect(mc.beyondPruning(ctx)).toBe(false);
+    // Right after edits were appended Pi's usage still counts the pruned results: wait for the next response.
+    enabled = true;
+    const handlers = new Map<string, (event: unknown) => unknown>();
+    mc.register({ on: (name: string, handler: (event: unknown) => unknown) => { handlers.set(name, handler); }, getActiveTools: () => [CONTEXT_TOOL], setActiveTools: () => {}, getAllTools: () => [] } as unknown as Parameters<ModelContext["register"]>[0]);
+    (mc as unknown as { pending: Map<string, unknown> }).pending.set("r1", { type: "context_edit", targetId: "r1", replacement: { content: [] } });
+    handlers.get("turn_end")!({ entries: [] });
+    expect(mc.beyondPruning(ctx)).toBe(false);
+    handlers.get("turn_end")!({ entries: [] });
+    expect(mc.beyondPruning(ctx)).toBe(true);
   });
   it("the note is spaced: at once the first time, never on two requests in a row, then every NOTE_EVERY", () => {
     expect(NOTE_EVERY).toBeGreaterThanOrEqual(2);

@@ -64,8 +64,8 @@ async function switchTo(h: Harness, entry: MainModel) {
   await useModel(h, entry);
 }
 
-async function mainSession(options: { settings?: Record<string, unknown>; mode?: "tui" | "rpc" | "print"; beforeCalibration?: (h: Harness) => Promise<void>; orcheSteps?: FauxResponseStep[]; mainCompaction?: unknown } = {}) {
-  const h = await createHarness({ mainSteps: [], orcheSteps: options.orcheSteps ?? [], mode: options.mode ?? "tui", settings: options.settings ?? PI_SETTINGS, ...(options.orcheSteps ? { single: { spawn: false } } : {}), ...(options.mainCompaction !== undefined ? { mainCompaction: options.mainCompaction } : {}) });
+async function mainSession(options: { settings?: Record<string, unknown>; mode?: "tui" | "rpc" | "print"; beforeCalibration?: (h: Harness) => Promise<void>; orcheSteps?: FauxResponseStep[]; mainCompaction?: unknown; mainMode?: "direct" } = {}) {
+  const h = await createHarness({ ...(options.mainMode ? { mainMode: options.mainMode } : {}), mainSteps: [], orcheSteps: options.orcheSteps ?? [], mode: options.mode ?? "tui", settings: options.settings ?? PI_SETTINGS, ...(options.orcheSteps ? { single: { spawn: false } } : {}), ...(options.mainCompaction !== undefined ? { mainCompaction: options.mainCompaction } : {}) });
   opened.push(h);
   h.session.subscribe(event => { if (event.type === "compaction_end") compactionEnds.push({ reason: event.reason, aborted: event.aborted, ...(event.errorMessage ? { errorMessage: event.errorMessage } : {}) }); });
   await writeFile(join(h.cwd, "big.txt"), bigText);
@@ -180,6 +180,34 @@ describe("mainCompaction (main session, full extension)", () => {
     expect(h.session.getContextUsage()!.tokens!).toBeGreaterThan(window * 0.8);
     expect(compactions(h)).toHaveLength(1);
     expect(compactionEnds).toHaveLength(1);
+  });
+
+  it("direct (model-driven): above the limit with nothing prunable that could bring it under, main compacts through Pi instead of asking the model to prune", async () => {
+    // 2026-12-07 edge_emule after a reload: ~400k against a 300k limit, only small results to prune; the model pruned one at a time.
+    const { h, windowFor } = await mainSession({ mainMode: "direct" });
+    const main = mainModel("main", windowFor(PROMPT_TOKENS, 0.88), () => reply("noted"));
+    await switchTo(h, main);
+    await h.session.prompt(PROMPT);
+    await settled(h, () => compactions(h).length > 0);
+    expect(compactions(h)).toHaveLength(1);
+    expect(compactionEnds).toEqual([{ reason: "manual", aborted: false }]);
+    expect(main.recorded.requests.join("")).not.toContain("[orche context] Your context is");
+    expect(h.notifications.some(note => note.message.includes("pruning tool results cannot bring it back under: compacting automatically"))).toBe(true);
+  });
+
+  it("direct (model-driven) with Pi's compaction off: no compaction and no prune note; the user is told once to /compact", async () => {
+    const { h, windowFor } = await mainSession({ mainMode: "direct", settings: { compaction: { enabled: false } } });
+    const main = mainModel("main", windowFor(PROMPT_TOKENS, 0.88), () => reply("noted"));
+    await switchTo(h, main);
+    await h.session.prompt(PROMPT);
+    await settled(h);
+    for (const prompt of ["And now?", "Once more."]) {
+      await h.session.prompt(prompt);
+      await settled(h);
+    }
+    expect(compactions(h)).toHaveLength(0);
+    expect(main.recorded.requests.join("")).not.toContain("[orche context] Your context is");
+    expect(h.notifications.filter(note => note.message.includes("run /compact or start a new session"))).toHaveLength(1);
   });
 
   it("below 80% nothing compacts (and Pi's own threshold is not reached either)", async () => {

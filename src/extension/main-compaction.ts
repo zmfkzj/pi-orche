@@ -48,8 +48,8 @@ export interface MainCompactionSettings {
   maxTokens?: number;
   /**
    * Direct mode's strategy at the limit (docs/direct-mode.md "Context"): `model` (default) leaves it to the model, which prunes its
-   * own earlier tool results with context_prune (model-context.ts) when told so above the limit; `api` compacts
-   * through Pi's `ctx.compact()` as in the delegating modes, which always do.
+   * own earlier tool results with context_prune (model-context.ts) when told so above the limit, and main compacts through Pi only
+   * when pruning cannot bring it back under; `api` compacts through Pi's `ctx.compact()` as in the delegating modes, which always do.
    */
   direct: MainContextStrategy;
 }
@@ -160,8 +160,12 @@ export interface MainCompactionHooks {
   settings(): MainCompactionSettings;
   /** Whether main's running response may be interrupted (orche: no one-shot request and no held-back input). */
   canInterrupt(): boolean;
-  /** Whether the model manages main's context right now (model-context.ts): this module then never calls `ctx.compact()`. */
-  modelDriven?(): boolean;
+  /**
+   * Whether the model manages main's context right now (model-context.ts): `"model"` (this module never calls `ctx.compact()`),
+   * `"fallback"` (it does, but main is above its limit and pruning cannot bring it back under: compact as with `direct: "api"`, or
+   * tell the user once when that cannot run), or `false`.
+   */
+  modelDriven?(ctx: ExtensionContext): "model" | "fallback" | false;
   /** Runs `fn` later (default: a timer of `delayMs`, 0 ms when omitted), after Pi's own handlers of the current event. */
   schedule?: (fn: () => void, delayMs?: number) => void;
 }
@@ -212,6 +216,10 @@ export class MainCompaction {
   private releasing = false;
   /** orche's turn-starting messages that arrived while main compacted outside a run (`deliver`), in arrival order. */
   private held: { message: Message; options: TurnMessageOptions }[] = [];
+  /** The fallback could not compact (Pi's compaction off, a failed or ineffective attempt): the user was told once. */
+  private stuckNotified = false;
+  /** The last check was the model-driven fallback (the compaction notice says why). */
+  private fallback = false;
   private api: Api | undefined;
   private readonly schedule: (fn: () => void, delayMs?: number) => void;
 
@@ -253,7 +261,7 @@ export class MainCompaction {
       this.blocked = false;
       this.internalAbort = false;
     };
-    pi.on("session_start", () => { reset(); this.held = []; });
+    pi.on("session_start", () => { reset(); this.held = []; this.stuckNotified = false; });
     pi.on("session_shutdown", () => {
       // Held messages stay in the session they belong to, without a turn; nothing carries over to the next session.
       for (const item of this.held.splice(0)) {
@@ -339,12 +347,22 @@ export class MainCompaction {
       usage = ctx.getContextUsage();
     } catch { return { compact: false, reason: "no_usage" }; }
     const piEnabled = (piSettings as { compaction?: { enabled?: unknown } } | undefined)?.compaction?.enabled !== false;
+    let strategy: "model" | "fallback" | false;
+    try { strategy = this.hooks.modelDriven?.(ctx) ?? false; } catch { strategy = "model"; }
     const check = checkMainCompaction({
-      settings, piEnabled, usage, ineffective: this.ineffective, blocked: this.blocked, modelDriven: this.hooks.modelDriven?.() ?? false,
+      settings, piEnabled, usage, ineffective: this.ineffective, blocked: this.blocked, modelDriven: strategy === "model",
       ...(midRun ? { nativeReserve: piReserveTokens(piSettings, ctx.model) } : {}),
     });
     // Usage at or below the threshold re-arms the ratio after an ineffective compaction.
     if (!check.compact && check.reason === "below") this.ineffective = false;
+    this.fallback = strategy === "fallback";
+    if (strategy !== "fallback") this.stuckNotified = false;
+    else if (!check.compact && (check.reason === "pi_disabled" || check.reason === "blocked" || check.reason === "ineffective") && !this.stuckNotified) {
+      this.stuckNotified = true;
+      try {
+        if (ctx.hasUI && usage?.tokens != null) ctx.ui.notify(`orche: main context (${k(usage.tokens)} tokens) is above its limit and pruning tool results cannot bring it back under, but automatic compaction ${check.reason === "pi_disabled" ? "is off in Pi's settings" : check.reason === "blocked" ? "failed or was cancelled" : "did not bring it under"}: run /compact or start a new session.`, "warning");
+      } catch { /* the UI may be gone */ }
+    }
     return check;
   }
 
@@ -370,7 +388,7 @@ export class MainCompaction {
     const byCeiling = settings.maxTokens !== undefined && check.threshold === settings.maxTokens && settings.maxTokens < (ratioThreshold(check.contextWindow, settings.usageRatio) ?? Infinity);
     const limit = byCeiling ? `mainCompaction maxTokens ${k(settings.maxTokens!)}` : `mainCompaction ${ratio}%`;
     try {
-      if (ctx.hasUI) ctx.ui.notify(`orche: main context is at ${Math.round(check.percent)}% of the window (${k(check.tokens)}/${k(check.contextWindow)} tokens), above ${limit}: compacting automatically.${resume ? " The running response stops here and continues after the summary." : ""}`, "info");
+      if (ctx.hasUI) ctx.ui.notify(`orche: main context is at ${Math.round(check.percent)}% of the window (${k(check.tokens)}/${k(check.contextWindow)} tokens), above ${limit}${this.fallback ? " and pruning tool results cannot bring it back under" : ""}: compacting automatically.${resume ? " The running response stops here and continues after the summary." : ""}`, "info");
     } catch { /* the UI may be gone */ }
     // Called after Pi's compact() returned (its state is clear): release what was held, behind the continuation if any.
     const finish = (outcome: "done" | "failed") => {

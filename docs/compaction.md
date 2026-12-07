@@ -17,8 +17,9 @@ every extension's `session_before_compact` / `session_compact` hooks). Source: `
 { "mainCompaction": { "usageRatio": 0.8, "midRun": true } }
 ```
 
-In direct mode (`"direct": "model"`, the default) main never compacts through `ctx.compact()`: the model prunes its own earlier tool
-results with `context_prune` once it passes this limit ([direct-mode.md](direct-mode.md) "Context"). `"direct": "api"` keeps the
+In direct mode (`"direct": "model"`, the default) the model prunes its own earlier tool results with `context_prune` once main
+passes this limit ([direct-mode.md](direct-mode.md) "Context"); main compacts through `ctx.compact()` only when pruning every
+result worth pruning could not bring it back under. `"direct": "api"` keeps the
 compaction below for direct too; the delegating modes always use it.
 
 | value | meaning |

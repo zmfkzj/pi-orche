@@ -21,6 +21,11 @@
  * - Only results worth pruning are listed ({@link worthPruning}): a prune rewrites the cache from the pruned result on, which costs
  *   the write price on everything after it, against the read price it saves on each later request ({@link PRUNE_HORIZON_REQUESTS},
  *   the model's own cache prices). On 2026-12-07 (edge_emule) prunes of 1-4k tokens each rewrote ~200k cached tokens.
+ * - Only when pruning can bring main back under the limit ({@link pruneReachesLimit}: every result worth pruning, minus what a
+ *   replacement keeps). Otherwise no note: small prunes cannot help, and each would still cost the reasoning after it (2026-12-07
+ *   edge_emule after the reload: ~400k against a 300k limit, candidates of 0.4-1.8k tokens, 7 one-result prunes in 4 minutes).
+ *   main-compaction.ts then compacts through Pi's `ctx.compact()` as with `mainCompaction.direct: "api"`
+ *   ({@link ModelContext.beyondPruning}), or tells the user once to run /compact when it cannot.
  * - `context_prune` takes entry ids and a short note of what to keep. It replaces only the CONTENT of earlier tool results (never
  *   assistant messages or user input), so every tool call keeps its result and the conversation stays valid for the provider. The
  *   edits are queued and appended at the end of the turn (`turn_end` boundary drafts, after Pi persisted the turn), so they apply
@@ -45,6 +50,8 @@ export const MAX_EDITS = 50;
 export const MAX_KEEP_CHARS = 2_000;
 /** Start of every replacement: marks a result as pruned (not listed again, not prunable again). */
 export const PRUNED_MARK = "[pruned by you with context_prune";
+/** Characters a pruned result still holds, for the savings estimate: the mark, the call and a short `keep`. */
+export const REPLACEMENT_CHARS = 400;
 /** Requests from one note to the next while it applies (at least 2: never a note on two requests in a row). */
 export const NOTE_EVERY = 3;
 /** Rough characters per token for the saved-size estimate. */
@@ -170,15 +177,31 @@ export function prunableEntries(projection: ProjectionLike, protect: ReadonlySet
 export interface UsageView { tokens: number; contextWindow: number; limit: number }
 const k = (tokens: number) => `${Math.round(tokens / 100) / 10}k`;
 
+/** The results the note may list: large enough and worth pruning ({@link worthPruning}), largest first, uncapped. */
+function candidates(entries: readonly PrunableEntry[], prices: CachePrices): PrunableEntry[] {
+  return entries.filter(entry => entry.chars >= MIN_LISTED_CHARS && worthPruning(entry, prices)).sort((a, b) => b.chars - a.chars);
+}
+
+/** Tokens pruning every result worth pruning would save, each replacement keeping about {@link REPLACEMENT_CHARS}. */
+export function pruneSavings(entries: readonly PrunableEntry[], prices: CachePrices = DEFAULT_CACHE_PRICES): number {
+  return candidates(entries, prices).reduce((sum, entry) => sum + Math.max(0, entry.chars - REPLACEMENT_CHARS), 0) / CHARS_PER_TOKEN;
+}
+
+/** Whether pruning every result worth pruning brings `usage` to its limit or below (true at or below the limit already). */
+export function pruneReachesLimit(usage: UsageView, entries: readonly PrunableEntry[], prices: CachePrices = DEFAULT_CACHE_PRICES): boolean {
+  return usage.tokens <= usage.limit || usage.tokens - pruneSavings(entries, prices) <= usage.limit;
+}
+
 /**
  * The request-local note: usage, the limit and the largest results worth pruning ({@link worthPruning} at `prices`), asking to
- * prune them in one call. Undefined at or below the limit, and above it when nothing is worth pruning (a note without anything to
- * do would only cost the reasoning of the turn that reads it).
+ * prune them in one call. Undefined at or below the limit, and above it when nothing is worth pruning or when pruning all of it
+ * would still leave main above the limit ({@link pruneReachesLimit}; main-compaction.ts compacts instead): a note without anything
+ * that helps would only cost the reasoning of the turn that reads it.
  */
 export function contextNote(usage: UsageView, entries: readonly PrunableEntry[], prices: CachePrices = DEFAULT_CACHE_PRICES): string | undefined {
   if (usage.tokens <= usage.limit) return undefined;
-  const listed = [...entries].filter(entry => entry.chars >= MIN_LISTED_CHARS && worthPruning(entry, prices)).sort((a, b) => b.chars - a.chars).slice(0, LISTED_ENTRIES);
-  if (!listed.length) return undefined;
+  const listed = candidates(entries, prices).slice(0, LISTED_ENTRIES);
+  if (!listed.length || !pruneReachesLimit(usage, entries, prices)) return undefined;
   const percent = Math.round(usage.tokens / usage.contextWindow * 100);
   return [
     `[orche context] Your context is ${k(usage.tokens)} tokens (${percent}% of ${k(usage.contextWindow)}); your limit is ${k(usage.limit)}. You are over it: before your next step, prune what you no longer need of the results listed below, all in one context_prune call. Nothing is summarized for you.`,
@@ -224,6 +247,11 @@ export class ModelContext {
   /** Requests that asked for the note so far (one `context` event each) and the last one that got it ({@link noteDue}). */
   private requests = 0;
   private lastNote: number | undefined;
+  /**
+   * Edits were appended at the last turn end: Pi's usage still counts the results they replaced until the next response, so
+   * {@link beyondPruning} waits for it.
+   */
+  private settling = false;
   /** Edits appended so far in this runtime (status, tests). */
   appended = 0;
   constructor(private readonly hooks: ModelContextHooks) {}
@@ -236,6 +264,18 @@ export class ModelContext {
     if (!usage || usage.tokens === null || !Number.isFinite(usage.tokens)) return undefined;
     const limit = this.hooks.limit(usage.contextWindow);
     return limit === undefined ? undefined : { tokens: usage.tokens, contextWindow: usage.contextWindow, limit };
+  }
+
+  /**
+   * Whether main is above its limit and pruning cannot bring it back under ({@link pruneReachesLimit}): main-compaction.ts then
+   * compacts through Pi as with `mainCompaction.direct: "api"`. False when not enabled, without usage, or at or below the limit.
+   */
+  beyondPruning(ctx: Pick<ExtensionContext, "getContextUsage" | "sessionManager"> & Partial<Pick<ExtensionContext, "model">>): boolean {
+    const usage = this.usage(ctx);
+    if (this.settling || !usage || usage.tokens <= usage.limit) return false;
+    let entries: PrunableEntry[];
+    try { entries = prunableEntries(ctx.sessionManager.buildSessionProjection() as unknown as ProjectionLike, new Set(this.pending.keys())); } catch { return false; }
+    return !pruneReachesLimit(usage, entries, cachePrices(ctx.model));
   }
 
   tool(): ToolDefinition {
@@ -301,14 +341,15 @@ export class ModelContext {
 
   register(pi: Api): void {
     // index.ts activates the tool at the end of its own session_start, once the mode and settings are known.
-    pi.on("session_start", () => { this.pending.clear(); this.lastNote = undefined; });
-    pi.on("session_shutdown", () => { this.pending.clear(); this.lastNote = undefined; });
+    pi.on("session_start", () => { this.pending.clear(); this.lastNote = undefined; this.settling = false; });
+    pi.on("session_shutdown", () => { this.pending.clear(); this.lastNote = undefined; this.settling = false; });
     // After Pi persisted the turn: the queued edits as boundary drafts behind the other handlers' proposals; then the tool, if the
     // mode became direct during the turn (otherwise it is declared since the session start already).
     pi.on("turn_end", event => {
       const drafts = [...this.pending.values()];
       this.pending.clear();
       this.activate(pi);
+      this.settling = drafts.length > 0;
       if (!drafts.length) return undefined;
       this.appended += drafts.length;
       return { entries: [...event.entries, ...drafts] };

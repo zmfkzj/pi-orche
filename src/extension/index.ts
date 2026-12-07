@@ -597,9 +597,15 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
     /** `mainCompaction` of the config file read at session start (defaults without a valid file): main's ratio compaction (main-compaction.ts). */
     let mainCompactionSettings: MainCompactionSettings = { ...DEFAULT_MAIN_COMPACTION };
     // Main session only: worker and sub-worker sessions are created with `noExtensions` and never load this extension.
-    /** Direct mode with `mainCompaction.direct: "model"` (default): the model prunes its own context (model-context.ts), no ctx.compact(). */
+    /**
+     * Direct mode with `mainCompaction.direct: "model"` (default): the model prunes its own context (model-context.ts), no
+     * ctx.compact() unless main is above its limit and pruning cannot bring it back under (`fallback`).
+     */
     const modelDriven = () => state.effective === "direct" && mainCompactionSettings.enabled && mainCompactionSettings.direct === "model";
-    const mainCompaction = new MainCompaction({ settings: () => mainCompactionSettings, canInterrupt: () => !oneShot && !heldBack.length, modelDriven });
+    const mainCompaction = new MainCompaction({
+      settings: () => mainCompactionSettings, canInterrupt: () => !oneShot && !heldBack.length,
+      modelDriven: ctx => !modelDriven() ? false : modelContext.beyondPruning(ctx) ? "fallback" : "model",
+    });
     const modelContext = new ModelContext({ enabled: modelDriven, limit: contextWindow => mainThreshold(contextWindow, mainCompactionSettings) });
     pi.registerTool(modelContext.tool());
     modelContext.register(pi);
