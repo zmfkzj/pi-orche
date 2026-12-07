@@ -91,6 +91,12 @@ export interface SubWorkerEnvironment {
    */
   webFetch?(worker: PlannedWorker): { provider?: WorkerCapabilityProvider; unavailable?: string };
   /**
+   * The GUI desktop of one sub-worker that asked for it (`gui: true`, direct mode's own orche_spawn — docs/direct-mode.md "GUI sub-workers"),
+   * asked with its own id and role like orche_task's `gui` (pi-gui scopes by role). Unlike the other capabilities it is not optional for that
+   * worker: no provider or a refusal fails the sub-worker before it starts. Absent: `gui: true` fails the same way.
+   */
+  gui?(worker: PlannedWorker): WorkerCapabilityProvider | { error: string };
+  /**
    * `workerCompaction` of the orchestrator's assignment: with `subWorkers` on, a standard sub-worker (not game-asset/video) compacts
    * by its policy (role `sub-worker`) and gets back its own assignment verbatim (and, with extended essentials, its own work log and
    * the checked reference to its own transcript); never another worker's state. Absent or off: compaction stays off, as before.
@@ -189,10 +195,11 @@ export function createSubWorkerRunner(env: SubWorkerEnvironment): RunSubWorker {
     const route = specialist ? env.specialistRoute(worker.role as "game-asset" | "video") : cellRoute ?? verifyRoute ?? env.route;
     const image = specialist ? env.imageTool?.() : undefined;
     const guard = subWorkerGuard(worker, siblings, env.cwd);
+    const gui = worker.gui ? env.gui?.(worker) ?? { error: "gui: true needs the pi-gui package (no extension provides the GUI capability in this session)." } : undefined;
     const webFetch = env.webFetch?.(worker) ?? {};
     const codeGraph = env.codeGraph?.(worker) ?? {};
     const skillCache = env.skillCache?.(worker) ?? {};
-    const capabilities = mergeCapabilities([webFetch.provider, codeGraph.provider, skillCache.provider]);
+    const capabilities = mergeCapabilities([gui && !("error" in gui) ? gui : undefined, webFetch.provider, codeGraph.provider, skillCache.provider]);
     const cwd = worker.workspace ?? env.cwd;
     const sessionFile = env.sessionFile?.(worker.id);
     const ownThinking = specialist || (!!cellRoute && worker.route?.thinking !== undefined);
@@ -201,6 +208,9 @@ export function createSubWorkerRunner(env: SubWorkerEnvironment): RunSubWorker {
     const compaction = !specialist && env.compaction?.subWorkers ? subWorkerCompaction(env.compaction, prompt, counters) : undefined;
     const compactionFields = () => compaction ? { compactions: counters.compactions, ...(counters.cancelled || counters.failed ? { compactionEvents: { cancelled: counters.cancelled, failed: counters.failed } } : {}) } : {};
     const base = { id: worker.id, name: worker.name, role: worker.role, reason: worker.reason, ...(worker.files ? { files: [...worker.files] } : {}), ...(worker.workspace ? { workspace: worker.workspace } : {}), changes: [] as string[], modelSource: specialist || cellRoute ? "route" as const : env.routeSource, thinkingSource: ownThinking ? "route" as const : verifyRoute ? env.verifyThinkingSource ?? env.thinkingSource : env.thinkingSource };
+    if (gui && "error" in gui) {
+      return { ...base, status: "failed", summary: "", error: gui.error.startsWith("gui") ? gui.error : `gui: ${gui.error}`, model: route.model, ...(route.thinking ? { thinking: route.thinking } : {}), notStarted: true as const, requests: 0, models: {}, startedAt: Date.now(), durationMs: 0, costUSD: 0 } satisfies SubWorkerOutcome;
+    }
     let started = false;
     const fromStats = (stats: SpecialistStats) => ({ model: stats.model, ...(stats.thinking ? { thinking: stats.thinking } : {}), ...(started ? {} : { notStarted: true as const }), requests: stats.requests, models: { ...stats.models }, startedAt: stats.startedAt, durationMs: stats.durationMs, costUSD: stats.usage.cost, ...(stats.requests ? { usage: { input: stats.usage.input, output: stats.usage.output, cacheRead: stats.usage.cacheRead, cacheWrite: stats.usage.cacheWrite } } : {}), ...(stats.budget ? { budget: { ...stats.budget } } : {}), ...(stats.sessionFile ? { sessionFile: stats.sessionFile } : {}), ...(stats.deadline ? { deadline: subWorkerDeadline(stats.deadline) } : {}) });
     try {

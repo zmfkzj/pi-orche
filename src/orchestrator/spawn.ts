@@ -78,7 +78,8 @@ export function compactSpawnParametersFor(maxSubWorkers: number) {
       name: Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$", description: "Short unique name." }),
       role: Type.Enum([...SUB_WORKER_ROLES], { description: "implement writes its files; answer and verify are read-only." }),
       request: Type.String({ minLength: 1, description: "Self-contained: goal, acceptance criteria, file references; the sub-worker sees nothing else." }),
-      files: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Owned files or dirs (dir/); required for writing roles." })),
+      files: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Owned files or dirs (dir/); required for writing roles ([] only with gui)." })),
+      gui: Type.Optional(Type.Boolean({ description: "true: the sub-worker gets its own private GUI desktop (pi-gui), for apps, screenshots and signed-in browser work a writing role may do there." })),
     }, { additionalProperties: false }), { minItems: 1, maxItems: maxSubWorkers }),
   }, { additionalProperties: false });
 }
@@ -124,7 +125,7 @@ export function mdsdSpawnParametersFor(maxSubWorkers: number) {
   }, { additionalProperties: false });
 }
 /** One orche_spawn call of any tool variant. */
-export interface SpawnCall { reason: SpawnReason; workers: { name: string; role: SubWorkerRole; request: string; files?: string[]; from?: string; strategy?: unknown }[]; plan?: unknown; adapt?: unknown; excluded?: { path: string; reason: string; evidence: string[] }[]; reference?: { path: string; reason: string; evidence: string[] }[] }
+export interface SpawnCall { reason: SpawnReason; workers: { name: string; role: SubWorkerRole; request: string; files?: string[]; from?: string; strategy?: unknown; gui?: boolean }[]; plan?: unknown; adapt?: unknown; excluded?: { path: string; reason: string; evidence: string[] }[]; reference?: { path: string; reason: string; evidence: string[] }[] }
 
 /**
  * Canonical ownership paths: concrete files or directory prefixes (`dir/`, `dir/**`, `dir/**\/*` → `dir/`); globs, absolute and outside paths are errors.
@@ -171,14 +172,19 @@ export interface PlannedWorker {
   route?: RouteSettings;
   /** MDSD explorer with mdsd.explorerScratch: its private scratch directory, a write root like every orche worker's scratch. */
   scratch?: string;
+  /** Direct mode's own sub-workers (`gui: true`, docs/direct-mode.md "GUI sub-workers"): its own private GUI desktop from pi-gui. */
+  gui?: true;
 }
 
 /**
  * Validate one call and give the workers their ids (only after it is valid, so a refused call uses none). Throws an Error whose
  * message tells the orchestrator what to change. `maxSubWorkers`: the session's per-call cap (default MAX_SUB_WORKERS).
  */
-export function planSpawn(params: SpawnCall, options: { scope?: readonly string[]; cwd?: string; readOnly?: boolean; ultra?: boolean; mdsd?: boolean; maxSubWorkers?: number; nextId: () => string }): { workers: PlannedWorker[]; notes: string[] } {
+export function planSpawn(params: SpawnCall, options: { scope?: readonly string[]; cwd?: string; readOnly?: boolean; ultra?: boolean; mdsd?: boolean; maxSubWorkers?: number; gui?: boolean; nextId: () => string }): { workers: PlannedWorker[]; notes: string[] } {
   const { reason, workers } = params;
+  // `gui` exists only in direct mode's own orche_spawn (options.gui); the other schemas have no such field.
+  if (!options.gui && workers.some(worker => worker.gui !== undefined)) throw new Error("gui belongs to direct mode's own orche_spawn (main's sub-workers); here use orche_task with gui: true.");
+  const gui = (worker: { gui?: boolean }) => (options.gui && worker.gui === true ? { gui: true as const } : {});
   const notes: string[] = [];
   const max = options.maxSubWorkers ?? MAX_SUB_WORKERS;
   if (!workers.length || workers.length > max) throw new Error(`orche_spawn takes 1 to ${max} workers per call (this session's cap, set by single.maxSubWorkers).`);
@@ -219,16 +225,19 @@ export function planSpawn(params: SpawnCall, options: { scope?: readonly string[
     if (!writes) {
       if (worker.files?.length) notes.push(`files ignored for read-only ${worker.name}.`);
       if (worker.from !== undefined) throw new Error(`${worker.name}: from applies to implement candidates only (an answer candidate has no workspace).`);
-      return { name: worker.name, role: worker.role, request: worker.request, reason, ...(worker.strategy !== undefined ? { strategy: worker.strategy } : {}) };
+      return { name: worker.name, role: worker.role, request: worker.request, reason, ...(worker.strategy !== undefined ? { strategy: worker.strategy } : {}), ...gui(worker) };
     }
     if (options.readOnly) throw new Error(`${worker.name} (${worker.role}) would write files, but this assignment is read-only: spawn answer or verify workers only.`);
-    if (!worker.files?.length) throw new Error(`${worker.name} (${worker.role}) must name the files or directories it owns in files.`);
-    const files = scopePaths(worker.files, options.cwd);
+    // A writing-role GUI sub-worker of direct mode may own nothing (`files: []`): signed-in browser work through pi-gui's agent profile,
+    // which only writing roles get, often changes no workspace file. Its write guard then refuses every workspace write.
+    const guiOnly = options.gui && worker.gui === true && Array.isArray(worker.files) && worker.files.length === 0;
+    if (!worker.files?.length && !guiOnly) throw new Error(`${worker.name} (${worker.role}) must name the files or directories it owns in files${options.gui ? " (or files: [] with gui: true for GUI work that writes no workspace file)" : ""}.`);
+    const files = scopePaths(worker.files ?? [], options.cwd);
     if (options.scope) {
       const outside = files.filter(path => !options.scope!.some(owned => ownsPath(owned, path.replace(/\/$/, ""))));
       if (outside.length) throw new Error(`${worker.name} would own ${outside.join(", ")} outside your own write scope (${options.scope.join(", ")}).`);
     }
-    return { name: worker.name, role: worker.role, request: worker.request, reason, files, ...from };
+    return { name: worker.name, role: worker.role, request: worker.request, reason, files, ...from, ...gui(worker) };
   });
   // Candidates work in separate workspace copies: they may own the same paths. Everyone else shares the workspace.
   if (!candidates) {
@@ -366,6 +375,8 @@ export interface SpawnContext {
   ultra?: UltraSpawnHooks;
   /** MDSD mode: the search policy of this assignment (src/orchestrator/mdsd.ts); absent in the other modes. */
   mdsd?: SpawnStageHooks;
+  /** Direct mode's own orche_spawn (main as orchestrator): sub-workers may ask for `gui: true` (docs/direct-mode.md "GUI sub-workers"). */
+  gui?: boolean;
 }
 
 /**
@@ -424,7 +435,7 @@ export async function executeSpawn(context: SpawnContext, submitted: SpawnCall, 
   const stage = context.ultra ?? context.mdsd;
   const params = stage?.resolve ? stage.resolve(submitted) : submitted;
   stage?.validate(params.reason, params.workers, params);
-  const planned = planSpawn(params, { ...(context.scope ? { scope: context.scope } : {}), ...(context.cwd !== undefined ? { cwd: context.cwd } : {}), ...(context.readOnly ? { readOnly: true } : {}), ...(context.ultra ? { ultra: true } : {}), ...(context.mdsd ? { mdsd: true } : {}), ...(context.maxSubWorkers !== undefined ? { maxSubWorkers: context.maxSubWorkers } : {}), nextId: () => context.nextId() });
+  const planned = planSpawn(params, { ...(context.scope ? { scope: context.scope } : {}), ...(context.cwd !== undefined ? { cwd: context.cwd } : {}), ...(context.readOnly ? { readOnly: true } : {}), ...(context.ultra ? { ultra: true } : {}), ...(context.mdsd ? { mdsd: true } : {}), ...(context.maxSubWorkers !== undefined ? { maxSubWorkers: context.maxSubWorkers } : {}), ...(context.gui ? { gui: true } : {}), nextId: () => context.nextId() });
   const notes = planned.notes;
   const started = Date.now();
   const signals = [signal, context.signal].filter((item): item is AbortSignal => !!item);

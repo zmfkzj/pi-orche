@@ -109,6 +109,17 @@ run's end, Esc and the session's end cancel what it started. Main itself stays u
 delegate. Lean overhead: a compact schema (enums, one-line descriptions) and one sentence in the direct section; a faux first request
 is 8.5 KB with it (7.0 KB without, 13.7 KB with `direct.tools: "full"`). `single.spawn: false` removes it.
 
+### GUI sub-workers (`gui: true` in direct's `orche_spawn`)
+
+Direct has no `orche_task`, so its `orche_spawn` is the only way main hands GUI work to a worker with its own desktop. A sub-worker with
+`gui: true` asks the session's extensions for the `gui` capability exactly like orche_task's `gui` (same `orche:worker-capability`
+request: the sub-worker's id `main.N`, its role and `readOnly` for read-only roles), so pi-gui gives a writing role its persistent agent
+browser profile (`workerBrowserProfile`) and a read-only role a desktop without it. The provider's tools, instructions and timeouts join
+that sub-worker's session only and end with it. No provider or a refusal fails that sub-worker before it starts (`notStarted`, error
+`gui: …`); sub-workers without `gui` ask nothing. A writing-role GUI sub-worker may own no files (`files: []`): its write guard then
+refuses every workspace write. `gui` is refused in every other orche_spawn (orche_task workers' sub-workers): there orche_task `gui` stays
+the way. Tests: `test/extension/capability.test.ts` "gui capability (direct mode's orche_spawn sub-workers)".
+
 ## Verification
 
 `test/extension/direct.test.ts` (settings, timeout fill/override/disable, real Pi sessions: default timeout hit and note, explicit

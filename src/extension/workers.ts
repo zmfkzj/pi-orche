@@ -1416,7 +1416,7 @@ export class WorkerPool {
     try { audit = await WorkspaceAudit.open(args.cwd, undefined, { submodules: true }); } catch { audit = undefined; }
     const warned = warnings.map(warning => warning.replace(/^Warning: /, ""));
     return {
-      orchestrator: "main", cwd: args.cwd, maxSubWorkers: config.single.maxSubWorkers, signal: args.signal,
+      orchestrator: "main", cwd: args.cwd, maxSubWorkers: config.single.maxSubWorkers, signal: args.signal, gui: true,
       nextId: () => `main.${this.mainSubWorkers += 1}`,
       runWorker: createSubWorkerRunner({
         orchestrator: "main", cwd: args.cwd, runtime, claudeNative: config.claudeNative, ...(config.routes.workerExtensions?.length ? { extensionPaths: config.routes.workerExtensions } : {}),
@@ -1428,6 +1428,9 @@ export class WorkerPool {
         webFetch: planned => webFetchCapability(this.options.capability, { cwd: planned.workspace ?? args.cwd, workerId: planned.id, role: planned.role, readOnly: !WRITING_KINDS.has(planned.role) }),
         codeGraph: planned => codeGraphCapability(this.options.capability, { cwd: planned.workspace ?? args.cwd, workerId: planned.id, role: planned.role, readOnly: !WRITING_KINDS.has(planned.role) }),
         skillCache: planned => skillCacheCapability(this.options.capability, { cwd: planned.workspace ?? args.cwd, workerId: planned.id, role: planned.role, readOnly: !WRITING_KINDS.has(planned.role) }),
+        // Direct mode's GUI sub-workers (docs/direct-mode.md "GUI sub-workers"): the same request as orche_task's `gui`, so pi-gui gives a
+        // writing role its agent browser profile and a read-only role a desktop without it.
+        gui: planned => this.options.capability?.({ capability: "gui", cwd: planned.workspace ?? args.cwd, workerId: planned.id, role: planned.role, readOnly: !WRITING_KINDS.has(planned.role) }) ?? { error: "gui: true needs the pi-gui package (no extension provides the GUI capability in this session)." },
         ...(standardSubRoute !== subRoute ? { verifyRoute: subRoute, verifyThinkingSource: subThinkingSource } : {}),
         ...(thinkingPolicy.mode === "phase" ? { lengthLadder: thinkingPolicy.lengthRecovery } : {}),
         specialistRoute: role => resolveSpecialistRoute(config.routes, role, (provider, id) => !!runtime.getModel(provider, id)),

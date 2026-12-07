@@ -243,6 +243,42 @@ describe("web-fetch capability (orche_spawn sub-workers)", () => {
   });
 });
 
+describe("gui capability (direct mode's orche_spawn sub-workers)", () => {
+  const runner = (h: Harness, gui?: (worker: { id: string; role: string }) => WorkerCapabilityAnswer) => createSubWorkerRunner({
+    orchestrator: "main", cwd: h.cwd, runtime: h.runtime, route: h.orche.route, routeSource: "orchestrator", thinkingSource: "orchestrator",
+    specialistRoute: () => h.orche.route, prompt: worker => worker.request, timeoutMs: 30_000, maxTurns: 5,
+    ...(gui ? { gui: (planned: { id: string; role: string }) => gui(planned) ?? { error: "gui: true needs the pi-gui package" } } : {}),
+  });
+  it("loads the provider into a sub-worker that asked for gui: true, asked with its own id and writing role", async () => {
+    const provider = guiProvider();
+    const h = await createHarness({ mainSteps: [], orcheSteps: [tool("gui_probe", {}), tool("report_result", { kind: "implement", summary: "Clicked it", data: { status: "done" } })] });
+    open.push({ h, pool: new WorkerPool({ controller: new OrcheController({ agentDir: h.agentDir, createRuntime: async () => h.runtime }), agentDir: h.agentDir }) });
+    const run = runner(h, planned => provider.capability({ capability: "gui", cwd: h.cwd, workerId: planned.id, role: planned.role, readOnly: false }));
+    const { workers } = planSpawn({ reason: "isolation", workers: [{ name: "browser", role: "implement", request: "Open the dashboard", files: [], gui: true }] }, { gui: true, nextId: () => "main.1" });
+    expect(workers[0]!.gui).toBe(true);
+    const outcome = await run(workers[0]!, workers, new AbortController().signal, () => undefined);
+    expect(outcome.status).toBe("done");
+    expect(provider.requests).toEqual([{ capability: "gui", cwd: h.cwd, workerId: "main.1", role: "implement", readOnly: false }]);
+    expect(provider.events).toEqual(["start", "shutdown"]);
+  });
+  it("asks nothing for sub-workers without gui, fails a gui sub-worker before it starts when nobody provides it, and refuses gui outside direct", async () => {
+    const provider = guiProvider();
+    const h = await createHarness({ mainSteps: [], orcheSteps: [tool("report_result", { kind: "answer", summary: "Read it", data: {} })] });
+    open.push({ h, pool: new WorkerPool({ controller: new OrcheController({ agentDir: h.agentDir, createRuntime: async () => h.runtime }), agentDir: h.agentDir }) });
+    const plain = planSpawn({ reason: "isolation", workers: [{ name: "read", role: "answer", request: "Read" }] }, { gui: true, nextId: () => "main.1" }).workers;
+    expect(plain[0]!.gui).toBeUndefined();
+    expect((await runner(h, planned => provider.capability({ capability: "gui", cwd: h.cwd, workerId: planned.id, role: planned.role }))(plain[0]!, plain, new AbortController().signal, () => undefined)).status).toBe("done");
+    expect(provider.requests).toEqual([]);
+    const gui = planSpawn({ reason: "isolation", workers: [{ name: "ui", role: "answer", request: "Look", gui: true }] }, { gui: true, nextId: () => "main.2" }).workers;
+    const missing = await runner(h)(gui[0]!, gui, new AbortController().signal, () => undefined);
+    expect(missing).toMatchObject({ status: "failed", notStarted: true });
+    expect(missing.error).toMatch(/^gui: true needs the pi-gui package/);
+    const refused = await runner(h, () => ({ error: "desktop unavailable" }))(gui[0]!, gui, new AbortController().signal, () => undefined);
+    expect(refused).toMatchObject({ status: "failed", error: "gui: desktop unavailable" });
+    expect(() => planSpawn({ reason: "isolation", workers: [{ name: "ui", role: "answer", request: "Look", gui: true }] }, { nextId: () => "W1.1" })).toThrow(/direct mode's own orche_spawn/);
+  });
+});
+
 /** A stand-in for pi-codegraph: a shared factory object (like Pi's MCP extension for workers) plus its own registration. */
 function codeGraphProvider(options: { gui?: boolean } = {}) {
   const events: string[] = [];
