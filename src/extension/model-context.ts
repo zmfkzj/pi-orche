@@ -4,10 +4,16 @@
  * own context it no longer needs and prunes it, through Pi's native append-only `context_edit` entries.
  *
  * - The limit is main's compaction threshold (`mainCompaction` usageRatio / maxTokens of the current model's window, Pi's own
- *   estimate `ctx.getContextUsage()`). From {@link NOTICE_SHARE} of it on, `context_prune` is activated and each request carries a
- *   request-local note at its end (not persisted, so the cached prefix stays): usage, the limit, and the largest earlier tool
- *   results with their entry ids. Above the limit the note asks to prune before anything else. Nothing is forced: the run is never
- *   interrupted and no turn is started for it. Below the notice level nothing is added and the tool is not declared (lean).
+ *   estimate `ctx.getContextUsage()`). From {@link NOTICE_SHARE} of it on, `context_prune` is activated and a request-local note
+ *   (never persisted) goes at the end of some requests: usage, the limit, and the largest earlier tool results with their entry
+ *   ids. Above the limit the note asks to prune before anything else. Nothing is forced: the run is never interrupted and no turn
+ *   is started for it. Below the notice level nothing is added and the tool is not declared (lean).
+ * - The note is spaced ({@link noteDue}): never on two requests in a row, then every {@link NOTE_EVERY} requests (every
+ *   {@link NOTE_EVERY_OVER} above the limit, at once when the limit is first crossed). Pi marks the last message block for the
+ *   prompt cache, which is the note: the entry a note request writes ends in a note that later requests no longer carry, so it is
+ *   never read again. A later request reads the entry of the last request without a note, found within the provider's ~20-block
+ *   lookback. A note on every request left no such entry: on 2026-12-07 (edge_emule, bts/claude-opus-5-5 over CLIProxyAPI, ~237k
+ *   context above the limit) each of 18 requests in a row read only the system prompt and rewrote the whole conversation.
  * - `context_prune` takes entry ids and a short note of what to keep. It replaces only the CONTENT of earlier tool results (never
  *   assistant messages or user input), so every tool call keeps its result and the conversation stays valid for the provider. The
  *   edits are queued and appended at the end of the turn (`turn_end` boundary drafts, after Pi persisted the turn), so they apply
@@ -34,6 +40,10 @@ export const MAX_EDITS = 50;
 export const MAX_KEEP_CHARS = 2_000;
 /** Start of every replacement: marks a result as pruned (not listed again, not prunable again). */
 export const PRUNED_MARK = "[pruned by you with context_prune";
+/** Requests from one note to the next at the notice level (at least 2: never a note on two requests in a row). */
+export const NOTE_EVERY = 8;
+/** Requests from one note to the next above the limit (at least 2). */
+export const NOTE_EVERY_OVER = 3;
 /** Rough characters per token for the saved-size estimate. */
 const CHARS_PER_TOKEN = 4;
 
@@ -131,6 +141,21 @@ export function prunedContent(entry: PrunableEntry, keep: string | undefined): {
   return [{ type: "text", text: `${PRUNED_MARK}: ${entry.label}, ${k(Math.ceil(entry.chars / CHARS_PER_TOKEN))} tokens${kept ? `; kept: ${kept}` : "; nothing kept"}]` }];
 }
 
+/** The last request that carried a note: its request number and whether it was above the limit. */
+export interface LastNote { request: number; over: boolean }
+
+/**
+ * Whether request number `request` (at or above the notice level) gets the note: never right after a note request (the cache
+ * chain needs a note-free request between two notes, see the header), the first time, when the limit is newly crossed, and then
+ * every {@link NOTE_EVERY} ({@link NOTE_EVERY_OVER} above the limit) requests.
+ */
+export function noteDue(request: number, over: boolean, last: LastNote | undefined): boolean {
+  if (!last) return true;
+  const since = request - last.request;
+  if (since < 2) return false;
+  return (over && !last.over) || since >= (over ? NOTE_EVERY_OVER : NOTE_EVERY);
+}
+
 export interface ContextEditDraft { type: "context_edit"; targetId: string; replacement: { content: { type: "text"; text: string }[] } }
 
 type Api = Pick<ExtensionAPI, "on" | "getActiveTools" | "setActiveTools" | "getAllTools">;
@@ -147,6 +172,9 @@ export interface ModelContextHooks {
  */
 export class ModelContext {
   private readonly pending = new Map<string, ContextEditDraft>();
+  /** Requests that asked for the note so far (one `context` event each) and the last one that got it ({@link noteDue}). */
+  private requests = 0;
+  private lastNote: LastNote | undefined;
   /** Edits appended so far in this runtime (status, tests). */
   appended = 0;
   constructor(private readonly hooks: ModelContextHooks) {}
@@ -204,19 +232,27 @@ export class ModelContext {
     pi.setActiveTools([...active, CONTEXT_TOOL]);
   }
 
-  /** The request-local note for this request, if any (index.ts `context` hook appends it after the messages). */
+  /**
+   * The request-local note for this request, if any (index.ts `context` hook appends it after the messages; called once per
+   * request). Spaced by {@link noteDue}, so the prompt cache keeps an entry later requests can read.
+   */
   note(pi: Pick<ExtensionAPI, "getActiveTools">, ctx: Pick<ExtensionContext, "getContextUsage" | "sessionManager">): string | undefined {
+    const request = ++this.requests;
     const usage = this.usage(ctx);
-    if (!usage || !pi.getActiveTools().includes(CONTEXT_TOOL)) return undefined;
+    if (!usage || !pi.getActiveTools().includes(CONTEXT_TOOL) || usage.tokens < usage.limit * NOTICE_SHARE) return undefined;
+    const over = usage.tokens > usage.limit;
+    if (!noteDue(request, over, this.lastNote)) return undefined;
     let entries: PrunableEntry[] = [];
     try { entries = prunableEntries(ctx.sessionManager.buildSessionProjection() as unknown as ProjectionLike, new Set(this.pending.keys())); } catch { entries = []; }
-    return contextNote(usage, entries);
+    const note = contextNote(usage, entries);
+    if (note) this.lastNote = { request, over };
+    return note;
   }
 
   register(pi: Api): void {
     // index.ts activates the tool at the end of its own session_start, once the mode and settings are known.
-    pi.on("session_start", () => { this.pending.clear(); });
-    pi.on("session_shutdown", () => { this.pending.clear(); });
+    pi.on("session_start", () => { this.pending.clear(); this.lastNote = undefined; });
+    pi.on("session_shutdown", () => { this.pending.clear(); this.lastNote = undefined; });
     // After Pi persisted the turn: the queued edits as boundary drafts behind the other handlers' proposals; then the tool for the
     // next request once the usage reached the notice level.
     pi.on("turn_end", (event, ctx) => {

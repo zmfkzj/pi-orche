@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage as reply, fauxProvider, type FauxResponseStep } from "@earendil-works/pi-ai";
-import { contextNote, MODEL_CONTEXT_NOTE_TYPE, NOTICE_SHARE, prunableEntries, prunedContent, PRUNED_MARK } from "../../src/extension/model-context.js";
+import { contextNote, ModelContext, MODEL_CONTEXT_NOTE_TYPE, NOTE_EVERY, NOTE_EVERY_OVER, NOTICE_SHARE, noteDue, prunableEntries, prunedContent, PRUNED_MARK } from "../../src/extension/model-context.js";
 import { applyDirectTier, cliChoice } from "../../src/extension/main-model.js";
 import { CONTEXT_TOOL, MAIN_SPAWN_TOOL } from "../../src/extension/mode.js";
 import { createHarness, tool, type Harness } from "./harness.js";
@@ -52,6 +52,31 @@ describe("model-driven context: units", () => {
     expect(near).not.toContain("You are over it");
     expect(contextNote({ tokens: 31_000, contextWindow: 200_000, limit: 30_000 }, listed)).toContain("You are over it: before your next step, prune");
     expect(prunedContent(listed[0]!, "3 tests fail in a.test.ts:12")).toEqual([{ type: "text", text: `${PRUNED_MARK}: bash npm test, 2k tokens; kept: 3 tests fail in a.test.ts:12]` }]);
+  });
+  it("the note is spaced: never on two requests in a row, then every NOTE_EVERY (NOTE_EVERY_OVER above the limit), at once on crossing the limit", () => {
+    expect(NOTE_EVERY).toBeGreaterThanOrEqual(2);
+    expect(NOTE_EVERY_OVER).toBeGreaterThanOrEqual(2);
+    expect(noteDue(5, false, undefined)).toBe(true);
+    expect(noteDue(6, true, { request: 5, over: false })).toBe(false); // crossing right after a note: wait one request
+    expect(noteDue(7, true, { request: 5, over: false })).toBe(true);
+    expect(noteDue(5 + NOTE_EVERY - 1, false, { request: 5, over: false })).toBe(false);
+    expect(noteDue(5 + NOTE_EVERY, false, { request: 5, over: false })).toBe(true);
+    expect(noteDue(5 + NOTE_EVERY_OVER - 1, true, { request: 5, over: true })).toBe(false);
+    expect(noteDue(5 + NOTE_EVERY_OVER, true, { request: 5, over: true })).toBe(true);
+  });
+  it("ModelContext.note over the limit on every request (2026-12-07 edge_emule): no two notes in a row, so each next request reads a note-free cache entry", () => {
+    const mc = new ModelContext({ enabled: () => true, limit: () => 30_000 });
+    let tokens = 31_000;
+    const ctx = { getContextUsage: () => ({ tokens, contextWindow: 200_000 }), sessionManager: { buildSessionProjection: () => projection } } as unknown as Parameters<ModelContext["note"]>[1];
+    const pi = { getActiveTools: () => [CONTEXT_TOOL] };
+    const over = Array.from({ length: 10 }, () => mc.note(pi, ctx) !== undefined);
+    expect(over).toEqual([true, false, false, true, false, false, true, false, false, true]);
+    expect(over.some((note, i) => note && over[i - 1])).toBe(false);
+    // Below the notice level: nothing, and the tool must be declared for any note.
+    tokens = 1_000;
+    expect(mc.note(pi, ctx)).toBeUndefined();
+    tokens = 31_000;
+    expect(mc.note({ getActiveTools: () => [] }, ctx)).toBeUndefined();
   });
 });
 

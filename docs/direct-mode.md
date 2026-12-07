@@ -68,9 +68,14 @@ FreeHand (F in [stage-eval-freehand-2026-12-06.md](stage-eval-freehand-2026-12-0
 sees its context size after every turn and edits its own transcript. Direct applies part of that ([model-context.ts](../src/extension/model-context.ts)):
 
 - The limit stays `mainCompaction` (`usageRatio` of the current window, `maxTokens` cap), measured with Pi's own estimate. From 80% of
-  it on, `context_prune` is declared and each request ends with a request-local note (never persisted, so the cached prefix stays):
-  usage, the limit, and the largest earlier tool results with their entry ids. Above the limit the note asks to prune first. Nothing is
-  forced: no run is interrupted, no turn started, no summary written; below 80% of the limit the request has neither note nor tool.
+  it on, `context_prune` is declared and a request-local note (never persisted) ends some requests: usage, the limit, and the largest
+  earlier tool results with their entry ids. Above the limit the note asks to prune first. Nothing is forced: no run is interrupted,
+  no turn started, no summary written; below 80% of the limit the request has neither note nor tool.
+- The note is spaced: never on two requests in a row, then every 8 requests (every 3 above the limit, at once when the limit is first
+  crossed). Pi marks the last message block for the prompt cache, and on a note request that block is the note, so its cache entry
+  is never read again; the next request reads the entry of the last note-free request (within the provider's ~20-block lookback).
+  A note on every request left no such entry: on 2026-12-07 (edge_emule, `bts/claude-opus-5-5` over CLIProxyAPI, ~237k context
+  above the limit) 18 requests in a row read only the ~13k-token system prompt from cache and rewrote ~230k tokens each.
 - `context_prune({ prune: [{ id, keep? }] })` replaces the content of earlier tool results with `[pruned by you with context_prune: <call>,
   <size>; kept: <keep>]`. Only tool results (the bulk of a coding session, and the safe choice: every tool call keeps its result, the
   user's and the model's own messages stay). The edits are queued and appended as Pi `context_edit` entries at the end of the turn

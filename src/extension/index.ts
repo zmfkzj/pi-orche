@@ -984,7 +984,8 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       // the last pruning point exceed 8 or 8 MB, older tool images are replaced by a short note down to the newest 4 / 4 MB; user
       // attachments and the transcript stay as they are. Unchanged (same array) without enough images.
       const projected = projectImageContext(event.messages, IMAGE_CONTEXT_LIMITS);
-      // Direct mode, model-driven context (model-context.ts): usage, limit and the largest prunable results, from 80% of the limit on.
+      // Direct mode, model-driven context (model-context.ts): usage, limit and the largest prunable results, from 80% of the limit on,
+      // spaced (never on two requests in a row: the cache entry a note request writes ends in the note and is never read again).
       let contextNote: string | undefined;
       try { contextNote = modelContext.note(pi, ctx); } catch { contextNote = undefined; }
       const notes = [
