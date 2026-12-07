@@ -742,7 +742,7 @@ describe("main cache during a long orche_task", () => {
     expect(toolResults(h, "orche_task_attach")).toMatchObject([{ details: { attach: "ended" } }]);
   });
 
-  it("cache_warming_decision: every Pi stop becomes warm only while a background job runs (attached or detached), unless warming is off; a blocking wait:true task is not one", async () => {
+  it("cache_warming_decision: every Pi stop becomes warm only while main waits on work (a background job, attached or detached, or a blocking wait:true call), unless warming is off", async () => {
     const decide = (h: Harness, action: "warm" | "stop") => h.session.extensionRunner.emitCacheWarmingDecision({ type: "cache_warming_decision", warmCost: 0, missCost: 0, continuationProbability: 1, action });
     for (const warming of [true, false]) {
       const entered = deferred(), gate = deferred();
@@ -762,14 +762,15 @@ describe("main cache during a long orche_task", () => {
       expect(jobEntries(h).filter(entry => entry.event === "end")).toMatchObject([{ status: "done" }]);
       expect(await decide(h, "stop")).toBe("stop");
     }
-    // wait:true blocks main inside the call without a background job: Pi's decision stands.
+    // wait:true blocks main inside its own tool call: warmed too, and Pi's decision stands again once the call returned.
     const entered = deferred(), gate = deferred();
     const blocking = await harness([tool("orche_task", { role: "implement", request, wait: true }), reply("reviewed")], [gated(entered, gate, report())], { mainCache: { keepalive: false } });
     const run = blocking.session.prompt("go");
     await entered.promise;
-    expect(await decide(blocking, "stop")).toBe("stop");
+    expect(await decide(blocking, "stop")).toBe("warm");
     gate.resolve();
     await run;
     expect(jobEntries(blocking)).toEqual([]);
+    expect(await decide(blocking, "stop")).toBe("stop");
   });
 });

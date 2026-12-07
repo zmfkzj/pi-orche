@@ -7,9 +7,10 @@
  * its economics say a refresh pays (`expectedSavings >= $0.05`), which a model priced at 0 (subscription routes) never does.
  *
  * Two levers, both main-session only:
- * - `warming` (default on): while an orche background job runs, every `cache_warming_decision` that Pi resolved to `stop` (a model
+ * - `warming` (default on): while main waits on work (an orche background job runs, or one of main's own tool calls runs: a long
+ *   bash or orche_spawn in direct mode, a blocking orche_task), every `cache_warming_decision` that Pi resolved to `stop` (a model
  *   without prices, or a priced one whose refresh Pi found below its $0.05 savings threshold) is turned into `warm`. Prices are never
- *   faked (cost display unchanged). Without a running background job Pi's decision stands.
+ *   faked (cost display unchanged). Otherwise (idle main, a model streaming) Pi's decision stands.
  * - `keepalive` (default "auto"): an attached orche_task / orche_task_attach wait is released on schedule (detach reason
  *   `keepalive`) shortly before main's cache would expire, so main's next request (re-attaching) reads and refreshes the cache and
  *   starts a new CacheWarmer window. "auto" schedules it after what the CacheWarmer covers (or from an assumed lifetime for models
@@ -26,7 +27,7 @@ import {
 } from "@earendil-works/pi-ai";
 
 export interface MainCacheSettings {
-  /** Turn Pi's `stop` warming decisions into `warm` while an orche background job runs (`cache_warming_decision`). */
+  /** Turn Pi's `stop` warming decisions into `warm` while main waits on a background job or its own tool call (`cache_warming_decision`). */
   warming: boolean;
   /** Keepalive detach of attached waits: "auto" (from the model's cache lifetime and Pi's warming), off, or a fixed interval in minutes. */
   keepalive: "auto" | false | number;
@@ -109,12 +110,13 @@ export function hasNoPricing(model: CacheModel | undefined): boolean {
 }
 
 /**
- * The `cache_warming_decision` override: `warm` whenever Pi resolved a refresh to `stop` while an orche background job runs and
- * `warming` is on, whatever the model's prices (none, or a refresh below Pi's savings threshold); nothing (Pi's decision stands)
- * otherwise. Pi only asks when warming is on, the model declares a lifetime and the request can be replayed.
+ * The `cache_warming_decision` override: `warm` whenever Pi resolved a refresh to `stop` while main waits on work (`waiting`: an
+ * orche background job or one of main's own tool calls runs) and `warming` is on, whatever the model's prices (none, or a refresh
+ * below Pi's savings threshold); nothing (Pi's decision stands) otherwise. Pi only asks when warming is on, the model declares a
+ * lifetime and the request can be replayed.
  */
-export function warmingOverride(event: { action: "warm" | "stop" }, jobRunning: boolean, settings: Pick<MainCacheSettings, "warming">): { action: "warm" } | undefined {
-  if (!settings.warming || !jobRunning || event.action !== "stop") return undefined;
+export function warmingOverride(event: { action: "warm" | "stop" }, waiting: boolean, settings: Pick<MainCacheSettings, "warming">): { action: "warm" } | undefined {
+  if (!settings.warming || !waiting || event.action !== "stop") return undefined;
   return { action: "warm" };
 }
 

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { readdir } from "node:fs/promises";
 import { fauxAssistantMessage as reply, type FauxResponseStep } from "@earendil-works/pi-ai";
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
@@ -74,6 +74,21 @@ describe("direct settings (orche.config.json direct, bashTimeout)", () => {
 });
 
 describe("main's default bash timeout in a real Pi session", () => {
+  it("cache_warming_decision: Pi's stop becomes warm while main's own bash runs (no orche job in direct mode), and stands again afterwards or with warming off", async () => {
+    for (const warming of [true, false]) {
+      const h = await harness({ mainSteps: [tool("bash", { command: "sleep 3; echo done", timeout: 30 }), reply("ok")], orcheSteps: [], mainMode: "direct", mainCache: { warming, keepalive: false } });
+      const decide = () => h.session.extensionRunner.emitCacheWarmingDecision({ type: "cache_warming_decision", warmCost: 0, missCost: 0, continuationProbability: 1, action: "stop" });
+      expect(await decide()).toBe("stop");
+      let running = false;
+      h.session.subscribe(event => { if (event.type === "tool_execution_start") running = true; });
+      const run = h.session.prompt("run it");
+      await vi.waitFor(() => expect(running).toBe(true), { timeout: 10_000 });
+      expect(await decide()).toBe(warming ? "warm" : "stop");
+      await run;
+      expect(textOf(toolResults(h)[0])).toContain("done");
+      expect(await decide()).toBe("stop");
+    }
+  }, 30_000);
   it("a bash call without timeout is stopped at the configured default and says how to lift it", async () => {
     const h = await harness({ mainSteps: [tool("bash", { command: "sleep 20; echo unreached" }), reply("ok")], orcheSteps: [], mainMode: "direct", bashTimeout: { seconds: 1 } });
     const started = Date.now();

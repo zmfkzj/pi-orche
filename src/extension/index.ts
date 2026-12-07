@@ -907,9 +907,17 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       if (found.legacyMode && found.legacyMode !== LEGACY_STRONG_MODE && !found.error) ctx.ui.notify(`orche: mainMode "${found.legacyMode}" in ${found.path} was removed (multi-agent orche_run delegation); using "single". Set mainMode to one of ${MAIN_MODES.join(", ")}.`, "warning");
     });
     // Main's prompt cache while a task runs (main-cache.ts): the turn clock a keepalive counts from, and Pi's warming decisions while
-    // a background job runs (every `stop`, for a model without prices or a refresh below Pi's savings threshold, becomes `warm`).
+    // main waits on a background job or its own tool call (every `stop`, for a model without prices or a refresh below Pi's savings
+    // threshold, becomes `warm`).
     pi.on("turn_start", () => { lastTurnStartAt = Date.now(); });
-    pi.on("cache_warming_decision", event => warmingOverride(event, jobRunning(), mainCacheSettings));
+    // Main's own tool calls that are running (direct mode's long bash and orche_spawn, a blocking orche_task): main sends no request
+    // while one runs, so its cache is warmed then too. Cleared when the run settles, in case an aborted call never reported its end.
+    const mainToolCalls = new Set<string>();
+    pi.on("tool_execution_start", event => { mainToolCalls.add(event.toolCallId); });
+    pi.on("tool_execution_end", event => { mainToolCalls.delete(event.toolCallId); });
+    pi.on("agent_settled", () => { mainToolCalls.clear(); });
+    pi.on("session_shutdown", () => { mainToolCalls.clear(); });
+    pi.on("cache_warming_decision", event => warmingOverride(event, jobRunning() || mainToolCalls.size > 0, mainCacheSettings));
     // Every run main starts while idle (Pi 1.2.0+: user prompts and runs a triggerTurn message starts alike; older hosts: user
     // prompts only). Both kinds get the skill list and the delegation section of the mode in force, and the first takes the notice.
     pi.on("before_agent_start", event => {
