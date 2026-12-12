@@ -45,6 +45,10 @@ reasoning below the requested level. Leave it off if different phases intentiona
 change provider capabilities, add requests or write Pi settings. The existing guard when main already has the target model
 selected is unchanged.
 
+Add `keepProfileEffort` to the existing `mainCache` object in `~/.pi/agent/orche.config.json` for a user-wide preference.
+If a trusted project has `.pi/orche.config.json`, that file takes precedence instead of merging with the user file.
+The setting is read at session start: use `/reload` in an open session after enabling it or switching it back to `false`.
+
 The check uses the active branch's last assistant, not the previous profile name. A real model/API/provider change, a
 system/tool patch, context edit, branch summary, compaction, failed response, unknown or no longer supported level, or no
 recent measured read leaves the selection alone. Freshness uses `cacheAgeLimitMs` (30 minutes on GPT-5.6+ Responses,
