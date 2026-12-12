@@ -1,4 +1,4 @@
-# `Request exceeds the maximum size`: worker 이미지 요청 예산
+# `Request exceeds the maximum size`: main·worker 이미지 요청 예산
 
 ## 관측한 원인 (2026-10-09)
 
@@ -51,14 +51,14 @@ assignment 정리가 꺼져 있거나 compaction을 사용하지 않는 worker�
 ## 범위와 한계
 
 - 이 방어는 **누적 도구 이미지** 문제를 해결한다. 최신 이미지 하나가 지나치게 크거나 사용자 첨부·도구 스키마·텍스트만으로 요청이 커진 경우에는 별도 축소가 필요하다.
-- main Pi 세션(direct 포함)은 2026-12-07부터 같은 배치 정리(`projectImageContext`, 같은 한도)를 자기 `context` hook에서 적용한다([direct-mode.md](direct-mode.md)). main에는 worker의 cache anchor가 없다.
+- main Pi 세션(direct 포함)은 2026-12-07부터 같은 배치 정리를 사용한다. [최근 7일 재생](main-cache.md)에서 `claude-opus-5-5-high`의 이미지 정리 61건 모두 1만 토큰 넘게 재사용하지 못했다(정리 없는 이미지 추가 547건에서는 0건). 2026-12-12부터 main도 `context`에서 `planImageContext`로 경계를 고르고 `before_provider_request`에서 Anthropic Messages 요청에 worker와 같은 anchor를 표시한다. 성공 응답에서만 인계를 확정하며, 트리 이동·압축 때는 이전 경계를 잊고 세션 시작 때 상태를 새로 만든다. 이미지 보존 한도는 바꾸지 않았다.
 - 오래된 이미지가 모델 입력에서 빠지며 prefix cache hit도 줄어들 수 있다. 원본 기록을 보존하고 최신 관측·텍스트 근거를 유지하는 대가로 요청 크기를 제한한다. 배치 정리는 이 손실을 정리 시점에만 생기게 하지만, 정리 직후에는 최소 4장만 남아 시각 문맥이 rolling보다 적다.
 - 자동 provider 재시도, 도구 재실행, GUI 세션 재생성은 추가하지 않았다.
 
 ## 검증
 
 - `test/pi/image-cache-anchor.test.ts`: low-water trim(개수·바이트), anchor 위치와 "다음 정리는 이전 anchor 뒤에서만 바뀐다" 속성(개수·바이트 정리, multi-image, reasoning), 반복 call ID, compaction/assignment rebase, raw history 불변, 실제 Pi Anthropic serializer body에 마커 추가(TTL 복사, 4개 한도, 캐시 off, OAuth, Responses body 무시). 메시지 경계: 병렬 호출로 합쳐진 tool result 묶음에서 anchor가 항상 메시지 끝 블록이고 뒤가 assistant인지, 첫 묶음·묶음 중간·user 구분 메시지·버려지는 오류 assistant, 오류 이미지 꼬리, wire 쪽 거부. 인계: A_k→A_{k+1} 간격이 20 메시지를 넘는 정리에서 정리 요청은 같은 A_k 블록(그 앞 wire prefix 불변), 다음 요청은 A_{k+1}, 요청마다 마커 4개 이하·anchor 1개 이하; 첫 정리(이전 anchor 없음), 연속 정리(rolling), 응답 없는 정리 재시도, prefix를 바꾸는 projection·A_k 소실·compaction(reset 포함), 마커를 못 붙인 요청(캐시 off·OAuth).
-- `test/pi/image-cache-anchor-session.test.ts`: loopback Anthropic 서버로 실제 worker session의 wire body를 검사한다. 정리 2회 모두 이전 anchor까지의 블록이 같고, 마커는 4개 이하이며, 한도 오류 뒤에는 anchor를 붙이지 않는다. 텍스트 도구 결과를 사이에 둔 스크린샷(4번째 호출마다)으로 anchor가 32 wire 메시지씩 움직일 때, 정리 요청이 직전 요청과 같은 A_k 블록을 표시하고(prefix 불변) 다음 요청부터 A_{k+1}(20 메시지 초과 뒤)을 표시한다. loopback 검증이며 실제 provider cache 적중은 live gate로만 확인된다(이번 변경에서는 live 재측정을 하지 않았다).
+- `test/pi/image-cache-anchor-session.test.ts`: loopback Anthropic 서버로 실제 direct main과 worker session의 wire body를 검사한다. 정리 2회 모두 이전 anchor까지의 블록이 같고, 마커는 4개 이하이며, 한도 오류 뒤에는 anchor를 붙이지 않는다. 텍스트 도구 결과를 사이에 둔 스크린샷(4번째 호출마다)으로 anchor가 32 wire 메시지씩 움직일 때, 정리 요청이 직전 요청과 같은 A_k 블록을 표시하고(prefix 불변) 다음 요청부터 A_{k+1}(20 메시지 초과 뒤)을 표시한다. loopback 검증이며 실제 provider cache 적중은 live gate로만 확인된다(이번 변경에서는 live 재측정을 하지 않았다).
 
 ### Live gate (2026-11-25, 로컬 CLIProxyAPI `/v1/messages`, `claude-opus-5-5`)
 

@@ -12,7 +12,11 @@
  * nothing re-applies it later: a model or thinking level the user picks during the session (`/model`, the cycle keys) stays.
  */
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { clampThinkingLevel } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { cacheAgeLimitMs } from "../orchestration/cache-cost.js";
+import { needsCacheEffortProtection, supportsCachePreservingEffort } from "../pi/cache-effort.js";
+import { effortMappingFor } from "../pi/effort-mapping.js";
 import { DEFAULT_PROFILE, findProfile, INHERIT_MAIN, inheritsMain, inheritsMainThinking, profileNames, profileTiers, tierThinking, type ModelProfile, type ModelTiers, type ProfileTiers, type RouteSettings, type TierSettings } from "../orchestration/routing.js";
 import { withExtendedContext } from "../pi/extended-context.js";
 import { THINKING_LEVELS } from "../pi/thinking-levels.js";
@@ -79,6 +83,21 @@ export async function applyMainModel(
   return { applied: { model: tier.model, thinking: pi.getThinkingLevel(), contextWindow: model.contextWindow }, warnings: [] };
 }
 
+/** A one-shot profile restores the idle model without sending it a request. Inspect the last actual reply on this branch,
+ * not the intervening model_change entries. Only a recent cache read on the same transport is evidence of a warm prefix. */
+function warmProfileEffort(branch: readonly SessionEntry[], model: NonNullable<ExtensionContext["model"]>, requested: ThinkingLevel): ThinkingLevel | undefined {
+  if (!needsCacheEffortProtection(model) || supportsCachePreservingEffort(model)) return undefined;
+  const last = branch.findLast(entry => entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "context_edit" ||
+    (entry.type === "message" && (entry.message.role === "assistant" || entry.message.role === "system")));
+  if (last?.type !== "message" || last.message.role !== "assistant") return undefined;
+  const m = last.message, level = m.thinkingLevel, age = Date.now() - m.timestamp;
+  if (m.provider !== model.provider || m.api !== model.api || m.model !== model.id || (m.responseModel && m.responseModel !== model.id) ||
+      m.stopReason === "error" || m.stopReason === "aborted" || !(m.usage?.cacheRead > 0) || !(age >= 0 && age <= cacheAgeLimitMs(model)) ||
+      !level || clampThinkingLevel(model, level) !== level) return undefined;
+  const names = effortMappingFor(model).names;
+  return names[level] === names[clampThinkingLevel(model, requested)] ? undefined : level;
+}
+
 /**
  * Direct mode's model and effort (docs/direct-mode.md "Profiles"): in direct, main is the orchestrator (`orchestrator = main`), so
  * main runs on the profile's orchestrator tier of orche.config.json, resolved as orche_task resolves it (routing.ts profileTiers:
@@ -86,19 +105,23 @@ export async function applyMainModel(
  * model). The first candidate Pi can use wins (in Pi's model list, with credentials; `extendedContext` as for workers); the rest
  * are warnings. Thinking: `effort` (`--effort`) over the tier's own level (`thinking: "main"` or none keeps main's). `keepModel` /
  * `keepThinking`: the command line chose them (`--model`, `--thinking`) and they stay, each on its own. `refuseEffort`: an
- * effort-only change the provider cannot make without losing its cached prefix (cache-effort.ts); a model change starts a new
- * cache anyway, so its effort always applies.
+ * effort-only change the provider cannot make without losing its cached prefix (cache-effort.ts). `reentry` checks whether
+ * switching away from the idle model actually returns to a warm one-shot profile.
  */
 export async function applyDirectTier(
   pi: Pick<ExtensionAPI, "setModel" | "setThinkingLevel" | "getThinkingLevel">,
   ctx: Pick<ExtensionContext, "modelRegistry" | "model">,
   candidates: ProfileTiers["orchestrators"],
-  options: { effort?: ThinkingLevel; keepModel?: boolean; keepThinking?: boolean; refuseEffort?: (model: ExtensionContext["model"], level: ThinkingLevel) => boolean } = {},
+  options: {
+    effort?: ThinkingLevel; keepModel?: boolean; keepThinking?: boolean;
+    refuseEffort?: (model: ExtensionContext["model"], level: ThinkingLevel) => boolean;
+    reentry?: { branch: readonly SessionEntry[]; keepEffort: boolean };
+  } = {},
 ): Promise<{ model?: string; thinking?: string; source?: string; warnings: string[] }> {
   const warnings: string[] = [];
   const current = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
   let chosen: { key: string; tier: TierSettings } | undefined;
-  let changedModel = false;
+  let switchedTo: ExtensionContext["model"];
   for (const [index, candidate] of candidates.entries()) {
     const next = candidates[index + 1];
     const fallback = next ? `trying ${next.key} ${next.tier.model}` : "keeping main's model";
@@ -109,13 +132,23 @@ export async function applyDirectTier(
     const model = withExtendedContext(found, candidate.tier.extendedContext).model;
     const same = !!ctx.model && ctx.model.provider === model.provider && ctx.model.id === model.id && ctx.model.contextWindow === model.contextWindow;
     if (!same && !await pi.setModel(model)) { warnings.push(`orche direct: ${candidate.key} ${candidate.tier.model} has no configured credentials; ${fallback}.`); continue; }
-    changedModel = !same;
+    if (!same) switchedTo = model;
     chosen = candidate;
     break;
   }
-  const level = options.effort ?? tierThinking(chosen?.tier);
+  let level = options.effort ?? tierThinking(chosen?.tier);
+  if (level && !options.keepThinking && switchedTo && options.reentry) {
+    const warm = warmProfileEffort(options.reentry.branch, switchedTo, level);
+    if (warm) {
+      const why = `orche direct: ${switchedTo.provider}/${switchedTo.id} effort ${warm} → ${level} can invalidate the previous request's prompt cache.`;
+      if (options.reentry.keepEffort) {
+        warnings.push(`${why} mainCache.keepProfileEffort kept ${warm} instead of ${level}.`);
+        level = warm;
+      } else warnings.push(`${why} Applying the requested effort; set mainCache.keepProfileEffort to true to retain ${warm} instead.`);
+    }
+  }
   if (level && !options.keepThinking && level !== pi.getThinkingLevel()) {
-    if (!changedModel && options.refuseEffort?.(ctx.model, level)) warnings.push(`orche direct: thinking ${level} was NOT applied: this provider has no cache-preserving effort switch, so main keeps ${pi.getThinkingLevel()} on the same model (a new session or another model can start at ${level}).`);
+    if (!switchedTo && options.refuseEffort?.(ctx.model, level)) warnings.push(`orche direct: thinking ${level} was NOT applied: this provider has no cache-preserving effort switch, so main keeps ${pi.getThinkingLevel()} on the same model (a new session or another model can start at ${level}).`);
     else pi.setThinkingLevel(level);
   }
   const model = chosen && !inheritsMain(chosen.tier) && !options.keepModel ? chosen.tier.model : current;

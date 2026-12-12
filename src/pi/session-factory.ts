@@ -30,7 +30,7 @@ import { ensurePrivateDir, ensurePrivateFile } from "../agent/private-files.js";
 import type { createAssignmentProjector } from "./context-projection.js";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { IMAGE_CONTEXT_LIMITS, planImageContext } from "./image-context.js";
-import { chooseCacheAnchor, commitCacheAnchor, createCacheAnchorState, isCacheControlLimitError, resetCacheAnchor, withCacheAnchor, type CacheAnchorState } from "./cache-anchor.js";
+import { chooseCacheAnchor, createCacheAnchorState, finishCacheAnchor, resetCacheAnchor, withCacheAnchor, type CacheAnchorState } from "./cache-anchor.js";
 import { lengthRecoveryHandlers, type LengthRecoveryOptions } from "./length-recovery.js";
 import { outputCapHandler, withSummaryOutputCap } from "./output-cap.js";
 import { cliproxyToolStrictPayload } from "./cliproxy-tool-strict.js";
@@ -366,12 +366,7 @@ function createWorkerHygieneExtension(options: SessionOptions, getSession: () =>
     return outputCap({ payload: safe ?? payload }) ?? safe;
   };
   const messageEnd = (event: { message: AgentMessage }) => {
-    if (event.message.role === "assistant") {
-      // The provider answered: the anchor this request marked is cached, so the next request may hand over from it.
-      if (event.message.stopReason !== "error" && event.message.stopReason !== "aborted") commitCacheAnchor(anchors);
-      // The provider refused the anchor's marker budget: stop anchoring in this session, so the retry goes through.
-      else if (event.message.stopReason === "error" && isCacheControlLimitError(event.message.errorMessage)) anchors.disabled = true;
-    }
+    finishCacheAnchor(anchors, event.message);
     length.message_end(event as never);
     return unknownTool(event as never);
   };

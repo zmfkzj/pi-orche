@@ -257,6 +257,44 @@ describe("direct: --profile and --effort (orchestrator = main)", () => {
     expect(h.notifications.at(-1)?.message).toContain("nope");
     expect(modelOf(h)).toBe("tier-orch/o1");
   });
+  it.each([false, true])("a one-shot return to a warm profile respects keepProfileEffort=%s and restores the idle tier", async keepProfileEffort => {
+    const fast = fauxProvider({ provider: "tier-fast", api: "openai-responses", models: [{ id: "f1", reasoning: true }] });
+    const seen: string[] = [];
+    fast.setResponses([tool("read", { path: "greeting.txt" }), reply("done"), (_context, options) => { seen.push(options?.reasoning ?? "off"); return reply("ok"); }]);
+    const h = await harness({ mainMode: "direct", models, profiles, mainSteps: [], orcheSteps: [], mainCache: { keepProfileEffort },
+      providers: [tierProvider("tier-orch", "o1"), fast].map(item => ({ provider: item.provider })) });
+    await h.session.prompt("/orche direct --profile fast --effort high read greeting.txt");
+    expect(modelOf(h)).toBe("tier-orch/o1");
+    await h.session.prompt("/orche direct --profile fast --effort medium follow up");
+    expect(seen).toEqual([keepProfileEffort ? "high" : "medium"]);
+    expect(h.notifications.some(n => n.type === "warning" && n.message.includes("high → medium"))).toBe(true);
+    expect(modelOf(h)).toBe("tier-orch/o1");
+    expect(h.session.thinkingLevel).toBe("medium");
+  });
+  it("a restored idle model between one-shot profiles is not a new cache: warn by default, reuse only on opt-in", async () => {
+    const model = { provider: "cliproxyapi", id: "gpt-6.2-sol", api: "openai-responses", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" }, contextWindow: 400_000 };
+    const last = { role: "assistant", provider: model.provider, model: model.id, api: model.api, thinkingLevel: "xhigh", usage: { cacheRead: 180_000 }, timestamp: Date.now(), stopReason: "stop" };
+    const resume = async (keepEffort: boolean, patch = {}, extra: object[] = [], compat = {}) => {
+      let thinking = "medium"; // already the requested level after setModel: still check the actual previous request
+      const pi = { setModel: async () => true, setThinkingLevel: (level: string) => { thinking = level; }, getThinkingLevel: () => thinking };
+      const ctx = { model: { provider: "other", id: "idle" }, modelRegistry: { find: () => ({ ...model, compat }) } };
+      const branch = [{ type: "message", message: { ...last, ...patch } }, { type: "model_change" }, { type: "thinking_level_change" }, ...extra];
+      return applyDirectTier(pi as never, ctx as never, [{ key: "profiles.run.orchestrator", tier: { model: `${model.provider}/${model.id}` } }],
+        { effort: "medium", reentry: { branch: branch as never, keepEffort } });
+    };
+    const requested = await resume(false);
+    expect(requested.thinking).toBe("medium");
+    expect(requested.warnings[0]).toContain("xhigh → medium");
+    const kept = await resume(true);
+    expect(kept.thinking).toBe("xhigh");
+    expect(kept.warnings[0]).toContain("kept xhigh");
+    for (const result of [
+      await resume(true, { model: "another" }), await resume(true, { api: "another" }), await resume(true, { provider: "another" }),
+      await resume(true, { stopReason: "error" }), await resume(true, { usage: { cacheRead: 0 } }), await resume(true, { thinkingLevel: undefined }),
+      await resume(true, { timestamp: Date.now() - 31 * 60_000 }), await resume(true, {}, [], { supportsMidConvoEffort: true }),
+      ...await Promise.all(["compaction", "branch_summary", "context_edit"].map(type => resume(true, {}, [{ type }]))),
+    ]) expect(result).toMatchObject({ thinking: "medium", warnings: [] });
+  });
   it("applyDirectTier: CLI --model / --thinking each stay; unresolvable or locked candidates fall through; effort-only changes respect cache protection", async () => {
     const model = { provider: "p", id: "m", contextWindow: 100 };
     const other = { provider: "q", id: "n", contextWindow: 100 };

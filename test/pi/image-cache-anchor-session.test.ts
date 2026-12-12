@@ -4,7 +4,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
-import { ModelRuntime, type AgentSession } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createOrcheExtension } from "../../src/extension/index.js";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { createSession } from "../../src/pi/session-factory.js";
 import { IMAGE_CONTEXT_LIMITS, OMITTED_TOOL_IMAGE } from "../../src/pi/image-context.js";
@@ -42,7 +43,7 @@ const anchorAt = (body: Body) => {
   return undefined;
 };
 
-async function setup(script: { status?: number; body: string }[], imageEvery = 1) {
+async function setup(script: { status?: number; body: string }[], target: "main" | "worker", imageEvery = 1) {
   const root = await mkdtemp(join(tmpdir(), "orche-cache-anchor-")); roots.push(root);
   const bodies: Body[] = [];
   let calls = 0;
@@ -63,20 +64,32 @@ async function setup(script: { status?: number; body: string }[], imageEvery = 1
     models: [{ id: "test-model", input: ["text", "image"], contextWindow: 200_000, maxTokens: 256 }],
   } } }));
   const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath, refreshOnCreate: false });
-  const session = await createSession({
-    cwd: root, modelRuntime: runtime, route: { role: "test", model: "anthropic/test-model" }, instructions: "Observe until done.", tools: ["observe"],
-    retry: { enabled: false, maxRetries: 0, baseDelayMs: 1, maxAgentDelayMs: 1, provider: { maxRetries: 0, maxRetryDelayMs: 1 } },
-    customTools: [{ name: "observe", label: "observe", description: "Screenshot", parameters: Type.Object({}),
-      execute: async () => ({ content: [{ type: "text", text: "screen" }, ...(calls++ % imageEvery === 0 ? [{ type: "image" as const, data: png, mimeType: "image/png" }] : [])], details: undefined }) }],
-  });
+  const retry = { enabled: false, maxRetries: 0, baseDelayMs: 1, maxAgentDelayMs: 1, provider: { maxRetries: 0, maxRetryDelayMs: 1 } };
+  const customTools: ToolDefinition[] = [{ name: "observe", label: "observe", description: "Screenshot", parameters: Type.Object({}),
+    execute: async () => ({ content: [{ type: "text", text: "screen" }, ...(calls++ % imageEvery === 0 ? [{ type: "image" as const, data: png, mimeType: "image/png" }] : [])], details: undefined }) }];
+  let session: AgentSession;
+  if (target === "worker") {
+    session = await createSession({
+      cwd: root, modelRuntime: runtime, route: { role: "test", model: "anthropic/test-model" }, instructions: "Observe until done.", tools: ["observe"], retry, customTools,
+    });
+  } else {
+    await writeFile(join(root, "orche.config.json"), JSON.stringify({ mainMode: "direct", routes: {}, default: { model: "anthropic/test-model" } }));
+    const settingsManager = SettingsManager.inMemory({ retry, compaction: { enabled: false } });
+    const resourceLoader = new DefaultResourceLoader({ cwd: root, agentDir: root, settingsManager, noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
+      extensionFactories: [createOrcheExtension({ agentDir: root, inheritProviders: false })] });
+    await resourceLoader.reload();
+    ({ session } = await createAgentSession({ cwd: root, agentDir: root, modelRuntime: runtime, model: runtime.getModel("anthropic", "test-model")!,
+      settingsManager, resourceLoader, sessionManager: SessionManager.inMemory(root), customTools }));
+    await session.bindExtensions({});
+  }
   sessions.push(session);
   return { session, bodies };
 }
 
-describe("image cache anchor on worker requests through Pi's Anthropic transport (loopback)", () => {
+describe.each(["main", "worker"] as const)("image cache anchor on %s requests through Pi's Anthropic transport (loopback)", target => {
   it("anchors before the oldest kept screenshot, so every prune leaves the cached prefix up to the previous anchor unchanged", async () => {
     const turns = IMAGE_CONTEXT_LIMITS.maxImages * 2 + 2;
-    const { session, bodies } = await setup(Array.from({ length: turns + 1 }, (_, n) => ({ body: reply(n, n === turns) })));
+    const { session, bodies } = await setup(Array.from({ length: turns + 1 }, (_, n) => ({ body: reply(n, n === turns) })), target);
     await session.prompt("Observe the screen repeatedly");
     expect(bodies).toHaveLength(turns + 1);
     let prunes = 0;
@@ -102,7 +115,7 @@ describe("image cache anchor on worker requests through Pi's Anthropic transport
   it("stops anchoring in the session after the provider rejects the marker budget", async () => {
     const failing = IMAGE_CONTEXT_LIMITS.maxImages + 2;
     const script = [...Array.from({ length: failing }, (_, n) => ({ body: reply(n, false) })), { status: 400, body: LIMIT_ERROR }, { body: reply(failing + 1, false) }, { body: reply(failing + 2, true) }];
-    const { session, bodies } = await setup(script);
+    const { session, bodies } = await setup(script, target);
     await session.prompt("Observe").catch(() => undefined);
     expect(bodies).toHaveLength(failing + 1);
     expect(anchorAt(bodies[failing]!)).toBeDefined();
@@ -115,7 +128,7 @@ describe("image cache anchor on worker requests through Pi's Anthropic transport
   it("marks A_k on the prune request and A_{k+1} after it when the anchor moves more than 20 wire messages", async () => {
     // A screenshot every 4th call: the anchor moves by 16 turns (32 wire messages) per prune; prunes at the 9th and 13th image.
     const turns = 4 * (IMAGE_CONTEXT_LIMITS.maxImages + 5) + 2;
-    const { session, bodies } = await setup(Array.from({ length: turns + 1 }, (_, n) => ({ body: reply(n, n === turns) })), 4);
+    const { session, bodies } = await setup(Array.from({ length: turns + 1 }, (_, n) => ({ body: reply(n, n === turns) })), target, 4);
     await session.prompt("Observe the screen repeatedly");
     expect(bodies).toHaveLength(turns + 1);
     /** Anchor markers (blocks marked before the last message) with their wire position. */

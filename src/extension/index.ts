@@ -16,7 +16,8 @@ import { CONFIG_FILE, DEFAULT_SINGLE, loadOrcheConfigFile } from "./config.js";
 import { compactSpawnParametersFor, createSpawnTool, type SpawnContext } from "../orchestrator/spawn.js";
 import { DEFAULT_BASH_REVIEW, guardBashReview, registryAccess, type BashReviewSettings } from "./bash-review.js";
 import { applyDefaultBashTimeout, DEFAULT_BASH_TIMEOUT, DEFAULT_DIRECT, defaultTimeoutNote, isBashTimeout, type BashTimeoutSettings, type DirectReadEdit, type DirectSettings } from "./direct.js";
-import { IMAGE_CONTEXT_LIMITS, projectImageContext } from "../pi/image-context.js";
+import { planImageContext } from "../pi/image-context.js";
+import { chooseCacheAnchor, createCacheAnchorState, finishCacheAnchor, resetCacheAnchor, withCacheAnchor } from "../pi/cache-anchor.js";
 import { orcheTaskParameters, WORKER_CAPABILITY_CHANNEL, WorkerPool, type GoneWorker, type WorkerCapabilityAnswer } from "./workers.js";
 import { Type } from "typebox";
 import { JOB_ENTRY_TYPE, jobResultContent, TASK_RESULT_TYPE, TaskJobs, WORKER_ENTRY_TYPE, type AttachOptions, type DetachReason, type Job, type JobEntry, type JobToolResult, type QueueArgs, type QueuedTask, type QueueEvent } from "./jobs.js";
@@ -685,14 +686,19 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
      * Direct mode, `orchestrator = main`: main's model and thinking from `profile`'s orchestrator tier of the config file in force now
      * (main-model.ts applyDirectTier), `effort` over its thinking. Returns what main runs on now, for the notice.
      */
-    const applyDirectProfile = async (ctx: ExtensionCommandContext, profile: string, effort: ThinkingLevel | undefined): Promise<string> => {
+    const applyDirectProfile = async (ctx: ExtensionCommandContext, profile: string, effort: ThinkingLevel | undefined, request?: OneShotRequest): Promise<string> => {
       const found = await discoverConfiguredMainMode({ cwd: ctx.cwd, agentDir: options.agentDir ?? getAgentDir(), projectTrusted: ctx.isProjectTrusted() });
       let candidates: ReturnType<typeof profileTiers>["orchestrators"] = [];
       try { candidates = profileTiers(found.models, found.profiles, profile).orchestrators; } catch { candidates = []; }
-      const applied = await applyDirectTier(pi, ctx, candidates, { ...(effort ? { effort } : {}), refuseEffort });
+      const applied = await applyDirectTier(pi, ctx, candidates, {
+        ...(effort ? { effort } : {}), refuseEffort,
+        ...(request ? { reentry: { branch: ctx.sessionManager.getBranch(), keepEffort: mainCacheSettings.keepProfileEffort === true } } : {}),
+      });
       for (const warning of applied.warnings) ctx.ui.notify(warning, "warning");
+      if (request && effort && applied.thinking !== effort) request.effort = undefined;
       const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no model selected";
-      return `${model} ${pi.getThinkingLevel()}${applied.source ? ` (${applied.source}${effort ? `, --effort ${effort}` : ""})` : effort ? ` (--effort ${effort}; the profile sets no orchestrator)` : " (the profile sets no orchestrator: main keeps its model)"}`;
+      const used = effort && applied.thinking === effort;
+      return `${model} ${pi.getThinkingLevel()}${applied.source ? ` (${applied.source}${used ? `, --effort ${effort}` : ""})` : used ? ` (--effort ${effort}; the profile sets no orchestrator)` : " (the profile sets no orchestrator: main keeps its model)"}`;
     };
     /** Main's model back to the one before a direct request's `--profile`, unless someone changed it since (their choice stays). */
     const restoreMainModel = async (request: OneShotRequest | undefined, model: ExtensionContext["model"] | undefined) => {
@@ -982,6 +988,13 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       messages.splice(at, 0, { role: "system", content: "", sections: { [DELEGATION_SECTION]: wanted }, timestamp: Date.now() } as (typeof messages)[number]);
       return { messages };
     });
+    // Like workers, main marks the last stable user turn before the oldest kept tool image. On a prune the previous
+    // boundary still has to be marked, even when it is far outside the provider's lookback (cache-anchor.ts).
+    let imageAnchors = createCacheAnchorState();
+    pi.on("session_start", () => { imageAnchors = createCacheAnchorState(); });
+    pi.on("session_tree", () => resetCacheAnchor(imageAnchors));
+    pi.on("session_compact", () => resetCacheAnchor(imageAnchors));
+    pi.on("before_provider_request", (event, ctx) => ctx.model?.api === "anthropic-messages" ? withCacheAnchor(event.payload, imageAnchors) : undefined);
     // After a long main response failed without a tool call (long-response.ts), every model request of this session gets a short
     // request-local note at the end of its context (Pi's auto-retry included: `context` runs before each request) until a response
     // completes or the user aborts. Appended last, so the cached prefix of the request stays the same; never stored in the session.
@@ -989,8 +1002,9 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       // Main's tool images (screenshots) in the same request-local batches as a worker's (image-context.ts): once the images since
       // the last pruning point exceed 8 or 8 MB, older tool images are replaced by a short note down to the newest 4 / 4 MB; user
       // attachments and the transcript stay as they are. Unchanged (same array) without enough images.
-      const projected = projectImageContext(event.messages, IMAGE_CONTEXT_LIMITS);
-      // Direct mode, model-driven context (model-context.ts): usage, limit and the largest prunable results, from 80% of the limit on,
+      const { messages: projected, anchor } = planImageContext(event.messages);
+      chooseCacheAnchor(imageAnchors, anchor);
+      // Direct mode, model-driven context (model-context.ts): usage, limit and the largest prunable results above the limit,
       // spaced (never on two requests in a row: the cache entry a note request writes ends in the note and is never read again).
       let contextNote: string | undefined;
       try { contextNote = modelContext.note(pi, ctx); } catch { contextNote = undefined; }
@@ -1258,6 +1272,7 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
       return undefined;
     });
     pi.on("message_end", event => {
+      finishCacheAnchor(imageAnchors, event.message);
       const message = event.message as { role?: string; customType?: string; details?: { note?: { id?: unknown } } };
       if (message.role === "custom" && message.customType === SESSION_BUS_MESSAGE_TYPE && typeof message.details?.note?.id === "string") pendingNotes.delete(message.details.note.id);
       longResponse.messageEnd(event.message as Parameters<LongResponseWatch["messageEnd"]>[0]);
@@ -1425,7 +1440,7 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
           // and both go back when it ends. Without --profile, --effort alone changes main's thinking as before.
           if (parsed.mode === "direct" && parsed.profile !== undefined) {
             const before = { model: ctx.model, thinking: pi.getThinkingLevel() };
-            const main = await applyDirectProfile(ctx, selected.profile, parsed.effort);
+            const main = await applyDirectProfile(ctx, selected.profile, parsed.effort, request);
             request.mainModel = { ...(before.model ? { before: before.model } : {}), applied: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined };
             if (pi.getThinkingLevel() !== before.thinking) request.mainThinking = { before: before.thinking, applied: pi.getThinkingLevel() };
             ctx.ui.notify(`orche direct: main runs this request on profile ${selected.profile}: ${main}; back to ${before.model ? `${before.model.provider}/${before.model.id} ` : ""}${before.thinking} when it ends.`, "info");

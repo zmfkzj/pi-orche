@@ -27,11 +27,14 @@ describe("mainCache config", () => {
     expect(parseMainCacheConfig({ warming: false, keepalive: 45, assumedTtlMinutes: { "gemini-4-neon-*": 40 }, fallbackTtlMinutes: false })).toEqual({ warming: false, keepalive: 45, assumedTtlMinutes: { "gemini-4-neon-*": 40 }, fallbackTtlMinutes: false });
     expect(parseMainCacheConfig({ keepalive: false })).toEqual({ warming: true, keepalive: false, assumedTtlMinutes: {}, fallbackTtlMinutes: 40 });
     expect(parseMainCacheConfig({ fallbackTtlMinutes: 25 })).toMatchObject({ fallbackTtlMinutes: 25 });
+    expect(parseMainCacheConfig({ keepProfileEffort: true }).keepProfileEffort).toBe(true);
+    expect(parseMainCacheConfig(true).keepProfileEffort).toBeFalsy();
   });
 
   it("rejects unknown fields and bad values", () => {
     expect(() => parseMainCacheConfig({ ttl: 5 })).toThrow(/unknown field ttl/);
     expect(() => parseMainCacheConfig({ warming: "yes" })).toThrow(/warming: expected boolean/);
+    expect(() => parseMainCacheConfig({ keepProfileEffort: "yes" })).toThrow(/keepProfileEffort: expected boolean/);
     expect(() => parseMainCacheConfig({ keepalive: 0 })).toThrow(/keepalive/);
     expect(() => parseMainCacheConfig({ keepalive: "on" })).toThrow(/keepalive/);
     expect(() => parseMainCacheConfig({ assumedTtlMinutes: { "gemini-*": -1 } })).toThrow(/assumedTtlMinutes\.gemini-\*/);

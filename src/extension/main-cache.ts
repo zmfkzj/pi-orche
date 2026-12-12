@@ -30,6 +30,8 @@ import {
 } from "@earendil-works/pi-ai";
 
 export interface MainCacheSettings {
+  /** Opt in to retaining the effort of a warm one-shot profile when returning from the idle model (main-model.ts). */
+  keepProfileEffort?: boolean;
   /** Turn Pi's `stop` warming decisions into `warm` while main waits on a background job or its own tool call (`cache_warming_decision`). */
   warming: boolean;
   /** Keepalive detach of attached waits: "auto" (from the model's cache lifetime and Pi's warming), off, or a fixed interval in minutes. */
@@ -74,9 +76,10 @@ export function parseMainCacheConfig(value: unknown): MainCacheSettings {
   if (value === true) return defaultMainCache();
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("config.mainCache: expected false, true or an object");
   const settings = value as Record<string, unknown>;
-  const unknown = Object.keys(settings).filter(key => !["warming", "keepalive", "assumedTtlMinutes", "fallbackTtlMinutes"].includes(key));
+  const unknown = Object.keys(settings).filter(key => !["warming", "keepalive", "assumedTtlMinutes", "fallbackTtlMinutes", "keepProfileEffort"].includes(key));
   if (unknown.length) throw new Error(`config.mainCache: unknown field ${unknown.join(", ")}`);
   if (settings.warming !== undefined && typeof settings.warming !== "boolean") throw new Error("config.mainCache.warming: expected boolean");
+  if (settings.keepProfileEffort !== undefined && typeof settings.keepProfileEffort !== "boolean") throw new Error("config.mainCache.keepProfileEffort: expected boolean");
   const keepalive = settings.keepalive;
   if (keepalive !== undefined && keepalive !== "auto" && keepalive !== false && !(typeof keepalive === "number" && Number.isFinite(keepalive) && keepalive > 0 && keepalive <= MAX_KEEPALIVE_MINUTES)) {
     throw new Error(`config.mainCache.keepalive: expected "auto", false or minutes (0 < n <= ${MAX_KEEPALIVE_MINUTES})`);
@@ -96,6 +99,7 @@ export function parseMainCacheConfig(value: unknown): MainCacheSettings {
     throw new Error(`config.mainCache.fallbackTtlMinutes: expected false or minutes (0 < n <= ${MAX_KEEPALIVE_MINUTES})`);
   }
   return {
+    ...(settings.keepProfileEffort !== undefined ? { keepProfileEffort: settings.keepProfileEffort } : {}),
     warming: (settings.warming as boolean | undefined) ?? DEFAULT_MAIN_CACHE.warming,
     keepalive: (keepalive as MainCacheSettings["keepalive"] | undefined) ?? DEFAULT_MAIN_CACHE.keepalive,
     assumedTtlMinutes: assumed,

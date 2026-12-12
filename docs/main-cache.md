@@ -1,7 +1,55 @@
-# Main's prompt cache during long orche tasks (`mainCache`)
+# Main's prompt cache (`mainCache`)
 
 Source: `src/extension/main-cache.ts`, wiring in `src/extension/index.ts` (`attachOptions`, `turn_start`, `cache_warming_decision`),
 the release itself in `src/extension/jobs.ts` (`TaskJobs.wait` / `keepalive`), its text in `src/extension/job-view.ts`.
+
+## Where the prefix broke (week ending 2026-12-12 12:32 KST)
+
+To compare another week, run from the development checkout (no inference, aggregate counts only):
+
+```sh
+npx --no-install tsx experiments/stage-eval/cache-breaks.ts 7
+# Fixed baseline: append 2026-12-12T12:32:00+09:00 as the exclusive end.
+```
+
+Of 256 main Pi sessions with replies in the interval, 255 contributed 19,207 comparable pairs. Worker transcripts are not included. The script pairs each
+assistant with its nearest assistant ancestor, excluding errors, aborts, missing usage, compactions and branch summaries.
+The later message's timestamp determines inclusion. As in Pi's cache notices, count `min(previous prompt, current prompt)
+− current cacheRead` only above 1,024 tokens; prompt = input + cacheRead + cacheWrite. This is a proxy for lost reuse,
+**not** a bill or guaranteed savings. The script compares ordinary responses (not warm replays) and assumes the provider
+reports caching. It groups by the first applicable boundary, not a proven cause. A zero read and a partial miss are distinct.
+
+| CLIProxyAPI main, before this change | Pairs | >10k missed | Zero read | Missed tokens (>1,024) |
+|---|---:|---:|---:|---:|
+| `gpt-6.2-sol`, effort changed (`xhigh` ↔ `medium`) | 186 | 186 | 93 | 27,839,100 |
+| same model reselected, same effort | 88 | 2 | 1 | 335,441 |
+| `claude-opus-5-5-high`, tool image batch pruned | 61 | 61 | 0 | 7,631,965 |
+| same model, tool image added without a prune | 547 | 0 | 0 | 4,653 |
+
+These two high-loss boundaries account for 59% of the 60,089,829 missed tokens in main. They are not just long waits:
+within five minutes the GPT comparison was 155/155 vs 1/86 above 10k. Pi's `model_change` entries include switching
+back to an idle model and reselecting the same profile without an intervening request. The older `scripts/cache-gaps.py`
+intentionally excludes such transitions to study TTL. Here we compare the actual provider, API and model of the replies.
+For images the script replays Pi's session projection and `planImageContext` at the request boundaries. This assumes the
+current batching policy, not a recording of the provider's payload. Main now uses [the worker's image cache anchor](request-size.md)
+when the Anthropic payload has a spare marker. The part **after** the anchor still has to be rewritten. Worker image prunes
+already had anchors; do not add their losses to the potential savings from this change.
+
+### Returning to a one-shot profile
+
+`/orche direct --profile NAME` restores the idle model after each run. On switching back to a recently used model with a
+measured cache read and no advertised cache-safe effort switch, orche warns if the effective effort would change. The
+requested level wins by default. Setting `"mainCache": { "keepProfileEffort": true }` in `orche.config.json` instead
+keeps the previous request's effort, **even over `--effort`**, with a warning. This can increase reasoning cost or keep
+reasoning below the requested level. Leave it off if different phases intentionally require different levels. It does not
+change provider capabilities, add requests or write Pi settings. The existing guard when main already has the target model
+selected is unchanged.
+
+The check uses the active branch's last assistant, not the previous profile name. A real model/API/provider change, a
+system/tool patch, context edit, branch summary, compaction, failed response, unknown or no longer supported level, or no
+recent measured read leaves the selection alone. Freshness uses `cacheAgeLimitMs` (30 minutes on GPT-5.6+ Responses,
+4 minutes otherwise), not a provider guarantee. Provider-managed effort updates remain provider-managed. The historical
+observations do not measure post-installation hit rates; compare subsequent weeks on the same model and route.
 
 ## Why main's cache expires while a worker runs
 
@@ -31,6 +79,7 @@ request; a longer task loses it.
 |---|---|
 | omitted, `true` | the defaults above |
 | `false` | all off: Pi's own warming alone, attached waits are never released for the cache |
+| `keepProfileEffort` | `false` (default) or `true`: [keep a warm one-shot profile's effort on return](#returning-to-a-one-shot-profile). Independent of warming and keepalive. |
 | `warming` | `true` (default): while main **waits on work**: an orche **background job** runs (attached or detached; queued jobs wait for it) or one of **main's own tool calls** runs (direct mode's long `bash` or `orche_spawn`, a blocking `orche_task`), every `cache_warming_decision` that Pi resolved to `stop` is returned as `warm`: a model **without prices** ("cache economics unavailable") and a priced model whose refresh Pi found below its $0.05 savings threshold alike. Prices are not faked: session cost totals stay what they were, and warms of priced models are billed. Between tool calls (main idle, or streaming its own response) Pi's decision stands. Pi's CacheWarmer warms for at most 60 minutes after main's last request; beyond that the keeper (below) takes over. Pi only asks when its own warming is on (`cacheWarming` not `off`), the model declares a `promptCache` lifetime and the request can be replayed. |
 | `keepalive` | `"auto"` (default), `false`, or a fixed interval in minutes (`0 < n <= 1440`) for every model: the release of attached `orche_task` waits and the keeper's replays |
 | `assumedTtlMinutes` | `{ "<provider/id or id, * matches anything>": minutes }`: a cache lifetime to assume for models that declare no `promptCache`; the first matching key wins, so put `"*"` last to override the fallback for all of them. Used by `"auto"` only. Default: none. |

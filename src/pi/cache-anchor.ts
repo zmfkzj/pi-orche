@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageCacheAnchor } from "./image-context.js";
 
 /**
@@ -73,6 +74,13 @@ export function commitCacheAnchor(state: CacheAnchorState): void {
   if (!state.pending) return;
   state.sent = state.pending;
   state.pending = undefined;
+}
+
+/** Only an answered request can advance the handoff. A marker-budget rejection disables anchors for this session. */
+export function finishCacheAnchor(state: CacheAnchorState, message: AgentMessage): void {
+  if (message.role !== "assistant") return;
+  if (message.stopReason !== "error" && message.stopReason !== "aborted") commitCacheAnchor(state);
+  else if (state.pending?.marked && message.stopReason === "error" && isCacheControlLimitError(message.errorMessage)) state.disabled = true;
 }
 
 /** Forget every marked boundary (a compaction rewrote the request): the next request marks its planned anchor directly. */

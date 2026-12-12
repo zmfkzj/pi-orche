@@ -56,7 +56,8 @@ heartbeat bash apply there).
 Main now batches its tool images the way workers do ([request-size.md](request-size.md), [image-context.ts](../src/pi/image-context.ts)):
 request-local, once the tool images since the last pruning point exceed 8 images or 8 MB, the older ones are replaced by a short note down
 to the newest 4 / 4 MB; user attachments and the transcript are untouched, and a request with fewer images is unchanged. (Before, only
-worker sessions had this; a screenshot-heavy direct session carried every image on every request.) Main has no worker cache anchors.
+worker sessions had this; a screenshot-heavy direct session carried every image on every request.) Like workers, main uses one spare
+Anthropic cache marker before the oldest retained image and hands off the marker after a prune. Other transports keep their usual payload.
 
 ## Main as the orchestrator (2026-12-07, second step)
 
@@ -120,7 +121,9 @@ wins, the others are warnings. Thinking: `--effort` over the tier's level.
 | switching to a delegating mode | main keeps what it runs on (single's orchestrator is the orche_task worker) |
 
 An effort-only change on the same model keeps the existing cache protection (cache-effort.ts): refused with a warning where the provider
-has no cache-preserving effort switch; a model change starts a new cache anyway, so its effort applies.
+has no cache-preserving effort switch. A real model change starts a new cache, so its effort applies. Switching back from an idle
+model to the same warm one-shot profile is different: orche warns and honors the requested change by default. To retain the previous
+effort even over `--effort`, opt in with [`mainCache.keepProfileEffort`](main-cache.md#returning-to-a-one-shot-profile).
 
 ### Sub-workers: `orche_spawn` in direct (`single.spawn`, default on)
 
