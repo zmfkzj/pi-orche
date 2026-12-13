@@ -29,7 +29,7 @@ import { dirname, resolve } from "node:path";
 import { ensurePrivateDir, ensurePrivateFile } from "../agent/private-files.js";
 import type { createAssignmentProjector } from "./context-projection.js";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { imageContextLimitsFor, planImageContext } from "./image-context.js";
+import { IMAGE_CONTEXT_LIMITS, planImageContext } from "./image-context.js";
 import { chooseCacheAnchor, createCacheAnchorState, finishCacheAnchor, resetCacheAnchor, withCacheAnchor, type CacheAnchorState } from "./cache-anchor.js";
 import { lengthRecoveryHandlers, type LengthRecoveryOptions } from "./length-recovery.js";
 import { outputCapHandler, withSummaryOutputCap } from "./output-cap.js";
@@ -432,10 +432,9 @@ function createGuardExtension(guard: ToolGuard): Extension {
  */
 function createContextProjectionExtension(getProjector: () => SessionOptions["contextProjection"], anchors: CacheAnchorState): Extension {
   const path = "<orche:task-context>";
-  const context = (event: { messages: AgentMessage[] }, ctx?: { model?: { api?: string } }) => {
+  const context = (event: { messages: AgentMessage[] }) => {
     const projector = getProjector();
-    const limits = imageContextLimitsFor(ctx?.model?.api);
-    const plan = planImageContext(projector?.project(event.messages) ?? event.messages, limits, projector?.imageRebases);
+    const plan = planImageContext(projector?.project(event.messages) ?? event.messages, IMAGE_CONTEXT_LIMITS, projector?.imageRebases);
     chooseCacheAnchor(anchors, plan.anchor);
     return { messages: plan.messages };
   };

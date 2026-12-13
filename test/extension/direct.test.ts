@@ -199,8 +199,7 @@ describe("main's image context in direct mode", () => {
     await h.session.prompt("take screenshots");
     const last = seen.at(-1)!;
     expect(last).toHaveLength(21);
-    // The faux API is not Anthropic Messages (no cache anchor), so the ceiling is 20 (UNANCHORED_IMAGE_CONTEXT_LIMITS):
-    // 21 images exceed it, the request keeps the newest four, the older 17 carry the note.
+    // 21 images exceed the ceiling of 20: the request keeps the newest four, the older 17 carry the note.
     expect(last.filter(text => text.includes(OMITTED_TOOL_IMAGE))).toHaveLength(17);
     expect(last.slice(17).every(text => text.includes("image/png"))).toBe(true);
     // Below the ceiling nothing was touched (20 images in the request before the 21st).

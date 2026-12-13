@@ -126,8 +126,9 @@ describe.each(["main", "worker"] as const)("image cache anchor on %s requests th
   });
 
   it("marks A_k on the prune request and A_{k+1} after it when the anchor moves more than 20 wire messages", async () => {
-    // A screenshot every 4th call: the anchor moves by 16 turns (32 wire messages) per prune; prunes at the 9th and 13th image.
-    const turns = 4 * (IMAGE_CONTEXT_LIMITS.maxImages + 5) + 2;
+    // A screenshot every 4th call: the anchor moves by 4 × (max − keep) turns per prune; prunes at the 21st and 37th image.
+    const { maxImages, keepImages } = IMAGE_CONTEXT_LIMITS;
+    const turns = 4 * (maxImages + (maxImages - keepImages) + 1) + 2;
     const { session, bodies } = await setup(Array.from({ length: turns + 1 }, (_, n) => ({ body: reply(n, n === turns) })), target, 4);
     await session.prompt("Observe the screen repeatedly");
     expect(bodies).toHaveLength(turns + 1);

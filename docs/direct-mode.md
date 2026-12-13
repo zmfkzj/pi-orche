@@ -54,7 +54,7 @@ heartbeat bash apply there).
 ## Image context
 
 Main now batches its tool images the way workers do ([request-size.md](request-size.md), [image-context.ts](../src/pi/image-context.ts)):
-request-local, once the tool images since the last pruning point exceed 8 images or 8 MB, the older ones are replaced by a short note down
+request-local, once the tool images since the last pruning point exceed 20 images or 8 MB, the older ones are replaced by a short note down
 to the newest 4 / 4 MB; user attachments and the transcript are untouched, and a request with fewer images is unchanged. (Before, only
 worker sessions had this; a screenshot-heavy direct session carried every image on every request.) Like workers, main uses one spare
 Anthropic cache marker before the oldest retained image and hands off the marker after a prune. Other transports keep their usual payload.

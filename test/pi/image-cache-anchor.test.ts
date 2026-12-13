@@ -3,8 +3,10 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage as assistant, type Message, type Model, type ToolCall, type ToolResultMessage, type TranscriptContext } from "@earendil-works/pi-ai";
 import { stream as streamAnthropic } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { createAssignmentProjector } from "../../src/pi/context-projection.js";
-import { IMAGE_CONTEXT_LIMITS, compactionRebase, endsUserTurn, keptImageStart, planImageContext, type ImageContextLimits } from "../../src/pi/image-context.js";
+import { IMAGE_CONTEXT_LIMITS as DEFAULT_LIMITS, compactionRebase, endsUserTurn, keptImageStart, planImageContext, type ImageContextLimits } from "../../src/pi/image-context.js";
 import { anthropicToolId, chooseCacheAnchor, commitCacheAnchor, countCacheControl, createCacheAnchorState, isCacheControlLimitError, resetCacheAnchor, withCacheAnchor, type CacheAnchorState } from "../../src/pi/cache-anchor.js";
+/** The anchor mechanics do not depend on the ceiling; these histories are sized for an 8 → 4 batch (the default before 2026-12-13). */
+const IMAGE_CONTEXT_LIMITS = { ...DEFAULT_LIMITS, maxImages: 8 } satisfies ImageContextLimits;
 
 const call = (id: string): ToolCall => ({ type: "toolCall", id, name: "observe", arguments: {} });
 const shot = (id: string, data = "AAAA", timestamp = 2, count = 1): ToolResultMessage => ({
@@ -53,7 +55,8 @@ function history(turns: number): AgentMessage[] {
 
 describe("image cache anchor", () => {
   it.each<[string, ImageContextLimits]>([
-    ["default 8/4", IMAGE_CONTEXT_LIMITS],
+    ["default 20/4", DEFAULT_LIMITS],
+    ["8/4", IMAGE_CONTEXT_LIMITS],
     ["count-triggered 5/2", { maxImages: 5, maxBase64Bytes: 100_000, keepImages: 2, keepBase64Bytes: 100_000 }],
     ["byte-triggered", { maxImages: 50, maxBase64Bytes: 1_500, keepImages: 25, keepBase64Bytes: 700 }],
   ])("%s: every later request, prunes included, leaves the previous request unchanged up to its anchor", (_name, limits) => {
@@ -124,7 +127,7 @@ describe("rebases: compaction and assignment clears trim kept images to the low-
     for (let later = 0; later <= 9; later++) {
       const raw = compacted(later);
       const before = JSON.stringify(raw);
-      const plan = planImageContext(raw);
+      const plan = planImageContext(raw, IMAGE_CONTEXT_LIMITS);
       expect(JSON.stringify(raw)).toBe(before);
       counts.push(keptImages(plan.messages));
       if (previous && keptImages(plan.messages) === keptImages(previous) + 1) expect(firstDifference(previous, plan.messages)).toBe(previous.length);
@@ -132,7 +135,7 @@ describe("rebases: compaction and assignment clears trim kept images to the low-
     }
     // Without the trim the first request would carry 6 and prune at the 9th; with it: 4, growing to 8, pruned again to 4.
     expect(counts).toEqual([4, 5, 6, 7, 8, 4, 5, 6, 7, 8]);
-    expect(keptImages(planImageContext(compacted(0).filter(m => m.role !== "compactionSummary")).messages)).toBe(6);
+    expect(keptImages(planImageContext(compacted(0).filter(m => m.role !== "compactionSummary"), IMAGE_CONTEXT_LIMITS).messages)).toBe(6);
   });
 
   it("an assignment clear trims only kept images after the earliest newly cleared result", () => {
@@ -140,7 +143,7 @@ describe("rebases: compaction and assignment clears trim kept images to the low-
     const imagesIn = (rebases: { before: number; from: number }[]) => keptImages(planImageContext(raw, IMAGE_CONTEXT_LIMITS, rebases).messages);
     const all = keptImages(raw);
     expect(all).toBeLessThanOrEqual(IMAGE_CONTEXT_LIMITS.maxImages * 2);
-    const untrimmed = keptImages(planImageContext(raw).messages);
+    const untrimmed = keptImages(planImageContext(raw, IMAGE_CONTEXT_LIMITS).messages);
     expect(imagesIn([{ before: raw.length, from: 0 }])).toBeLessThanOrEqual(IMAGE_CONTEXT_LIMITS.keepImages);
     expect(imagesIn([{ before: raw.length, from: raw.length - 1 }])).toBe(untrimmed);
   });
@@ -179,7 +182,7 @@ const wireBlocks = (payload: unknown) => ((payload as { messages: { content: Wir
 
 describe("anchor marker on Pi's real Anthropic request body (no network)", () => {
   const raw = history(14);
-  const plan = planImageContext(raw);
+  const plan = planImageContext(raw, IMAGE_CONTEXT_LIMITS);
   const state = { ...createCacheAnchorState(), anchor: plan.anchor };
 
   it("marks the anchor's tool_result with a copy of Pi's marker (same TTL), within four markers, without mutating the input", async () => {
@@ -263,7 +266,7 @@ describe("anchors sit on Anthropic message boundaries (merged tool results)", ()
     let anchored = 0, prunes = 0, previous: ReturnType<typeof planImageContext> | undefined;
     for (let end = 2; end <= raw.length; end++) {
       if (raw[end - 1]!.role !== "toolResult" || raw[end]?.role === "toolResult") continue; // a complete group per request
-      const plan = planImageContext(raw.slice(0, end));
+      const plan = planImageContext(raw.slice(0, end), IMAGE_CONTEXT_LIMITS);
       if (previous) {
         const changed = firstDifference(previous.messages, plan.messages);
         if (changed < previous.messages.length) { prunes++; if (previous.anchor) expect(changed).toBeGreaterThan(previous.anchor.index + 1); }
@@ -323,7 +326,7 @@ async function warmUntilHandoff(requests: readonly AgentMessage[][]) {
   const state = createCacheAnchorState();
   let previous: string | undefined, marks: ReturnType<typeof anchorMarks> = [];
   for (let r = 0; r < requests.length; r++) {
-    const planned = planImageContext(requests[r]!).anchor;
+    const planned = planImageContext(requests[r]!, IMAGE_CONTEXT_LIMITS).anchor;
     if (state.sent?.marked && planned && planned.toolCallId !== previous) return { state, r, before: marks[0]!, planned };
     ({ marks } = await send(state, requests[r]!));
     previous = planned?.toolCallId;

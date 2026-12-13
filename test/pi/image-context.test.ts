@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage as assistant, type ImageContent, type ToolCall, type ToolResultMessage, type ThinkingContent } from "@earendil-works/pi-ai";
 import { createAssignmentProjector } from "../../src/pi/context-projection.js";
-import { IMAGE_CONTEXT_LIMITS, OMITTED_TOOL_IMAGE, UNANCHORED_IMAGE_CONTEXT_LIMITS, imageContextLimitsFor, keptImageStart, projectImageContext } from "../../src/pi/image-context.js";
+import { IMAGE_CONTEXT_LIMITS, OMITTED_TOOL_IMAGE, keptImageStart, projectImageContext } from "../../src/pi/image-context.js";
 
 const user = (text = "continue"): AgentMessage => ({ role: "user", content: text, timestamp: 1 });
 const image = (data = "AAAA"): ImageContent => ({ type: "image", data, mimeType: "image/png" });
@@ -129,13 +129,14 @@ describe("tool-image request budget (rolling semantics when keep* = max*)", () =
     const raw = Array.from({ length: 77 }, (_, i) => result(`${i}`, "A".repeat(431_324)));
     const projected = projectImageContext(raw);
     expect(images(raw)).toHaveLength(77);
-    // Batched default: pruned to 4 at image 9, 14, …, 74, then 3 more appended (75, 76, 77) → 7 images, never above 8.
-    expect(images(projected)).toHaveLength(7);
-    expect(images(projected).reduce((sum, b) => sum + b.data.length, 0)).toBe(7 * 431_324);
+    // Batched default: 20 such images exceed 8 MiB, so the byte ceiling binds first: pruned to 4 at image 20, 36, 52, 68, then
+    // 9 more appended (69–77) → 13 images, never above 19 (8,195,156 bytes).
+    expect(images(projected)).toHaveLength(13);
+    expect(images(projected).reduce((sum, b) => sum + b.data.length, 0)).toBe(13 * 431_324);
     expect((projected.at(-1) as ToolResultMessage).toolCallId).toBe("76");
     const rolling = projectImageContext(raw, { maxImages: IMAGE_CONTEXT_LIMITS.maxImages, maxBase64Bytes: IMAGE_CONTEXT_LIMITS.maxBase64Bytes });
-    expect(images(rolling)).toHaveLength(8);
-    expect(images(rolling).reduce((sum, b) => sum + b.data.length, 0)).toBe(3_450_592);
+    expect(images(rolling)).toHaveLength(19);
+    expect(images(rolling).reduce((sum, b) => sum + b.data.length, 0)).toBe(19 * 431_324);
   });
 
   it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])("rejects invalid budgets: %s", value => {
@@ -160,30 +161,27 @@ function rollingStart(sizes: number[], maxImages: number, maxBytes: number): num
   return start;
 }
 
-describe("batched tool-image pruning (default 8 → 4 images, 8 MB → 4 MB)", () => {
+describe("batched tool-image pruning (default 20 → 4 images, 8 MB → 4 MB)", () => {
   const limits8to4 = { maxImages: 8, maxBase64Bytes: 1000, keepImages: 4, keepBase64Bytes: 500 };
 
   it("keeps all images up to the ceiling, then prunes to the low-water mark and holds that point until the ceiling again", () => {
     const kept = Array.from({ length: 20 }, (_, n) => (n + 1) - keptImageStart(Array(n + 1).fill(1), limits8to4));
     expect(kept).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 4, 5, 6, 7, 8, 4, 5, 6, 7, 8, 4, 5]);
-    expect(IMAGE_CONTEXT_LIMITS).toMatchObject({ maxImages: 8, keepImages: 4, maxBase64Bytes: 8 * 1024 * 1024, keepBase64Bytes: 4 * 1024 * 1024 });
+    expect(IMAGE_CONTEXT_LIMITS).toMatchObject({ maxImages: 20, keepImages: 4, maxBase64Bytes: 8 * 1024 * 1024, keepBase64Bytes: 4 * 1024 * 1024 });
   });
 
-  it("prunes requests orche cannot anchor (not Anthropic Messages) at 20 images, with the same byte bound and low-water marks", () => {
-    expect(imageContextLimitsFor("anthropic-messages")).toBe(IMAGE_CONTEXT_LIMITS);
-    expect(imageContextLimitsFor(undefined)).toBe(IMAGE_CONTEXT_LIMITS);
-    for (const api of ["openai-completions", "openai-responses", "google-generative-ai"]) expect(imageContextLimitsFor(api)).toBe(UNANCHORED_IMAGE_CONTEXT_LIMITS);
-    expect(UNANCHORED_IMAGE_CONTEXT_LIMITS).toEqual({ maxImages: 20, keepImages: 4, maxBase64Bytes: IMAGE_CONTEXT_LIMITS.maxBase64Bytes, keepBase64Bytes: IMAGE_CONTEXT_LIMITS.keepBase64Bytes });
-    // 2026-12-13 Gemini main session: 300 KB screenshots read 4 per turn. Each start change is a prune (a full miss on Gemini).
-    const prunes = (limits: typeof IMAGE_CONTEXT_LIMITS | typeof UNANCHORED_IMAGE_CONTEXT_LIMITS) => {
+  it("prunes at 20 images instead of 8, with the same byte bound and low-water marks (fewer prunes, each a cache miss)", () => {
+    const previous = { ...IMAGE_CONTEXT_LIMITS, maxImages: 8 };
+    // 2026-12-13 Gemini main session: 300 KB screenshots read 4 per turn. Each start change is a prune.
+    const prunes = (limits: typeof previous) => {
       let count = 0;
       for (let n = 4; n <= 68; n += 4) if (keptImageStart(Array(n).fill(300_000), limits) !== keptImageStart(Array(n - 4).fill(300_000), limits)) count++;
       return count;
     };
-    expect(prunes(IMAGE_CONTEXT_LIMITS)).toBe(12);
-    expect(prunes(UNANCHORED_IMAGE_CONTEXT_LIMITS)).toBe(3);
+    expect(prunes(previous)).toBe(12);
+    expect(prunes(IMAGE_CONTEXT_LIMITS)).toBe(3);
     // Bytes still bind first for large screenshots: 1 MB images prune as often as before.
-    for (let n = 1; n <= 40; n++) expect(keptImageStart(Array(n).fill(1024 * 1024), UNANCHORED_IMAGE_CONTEXT_LIMITS)).toBe(keptImageStart(Array(n).fill(1024 * 1024), IMAGE_CONTEXT_LIMITS));
+    for (let n = 1; n <= 40; n++) expect(keptImageStart(Array(n).fill(1024 * 1024), IMAGE_CONTEXT_LIMITS)).toBe(keptImageStart(Array(n).fill(1024 * 1024), previous));
   });
 
   it("equals the rolling window when keep* equal the ceilings (random sizes, the newest image always kept)", () => {
