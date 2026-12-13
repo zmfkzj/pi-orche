@@ -305,7 +305,11 @@ describe("profiles through the worker pool: the profile governs the orchestrator
     const normalize = (text: string) => text.replaceAll("W2", "W1").replaceAll("T2", "T1");
     expect(normalize(firstUser(pool, "W2"))).toBe(firstUser(pool, "W1"));
     expect(pool.session("W2").getActiveToolNames()).toEqual(pool.session("W1").getActiveToolNames());
-    expect(normalize(pool.session("W2").systemPrompt)).toBe(pool.session("W1").systemPrompt);
+    // Pi 1.9.1+ names the request's model in the system prompt's `model` section; the rest of the prompt is the same.
+    expect(pool.session("W1").systemPrompt).toContain("<model>\nYou are powered by the model o1 (provider: tier-orch).\n</model>");
+    expect(pool.session("W2").systemPrompt).toContain("<model>\nYou are powered by the model s1 (provider: strong-orch).\n</model>");
+    const withoutModel = (text: string) => text.replace(/<model>\n[^\n]*\n<\/model>/, "<model/>");
+    expect(withoutModel(normalize(pool.session("W2").systemPrompt))).toBe(withoutModel(pool.session("W1").systemPrompt));
     expect([pool.session("W1").model?.id, pool.session("W2").model?.id]).toEqual(["o1", "s1"]);
   });
 

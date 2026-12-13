@@ -136,7 +136,9 @@ export interface RunResult {
 export async function runScenario(strategy: StrategyName, model: ModelName, options: { thinking?: "medium" | "high"; timeoutMs?: number; /** Recovery options instead of the strategy's (e.g. `{}`: the shipped defaults). */ recovery?: LengthRecoveryOptions } = {}): Promise<RunResult> {
   const dir = await mkdtemp(join(tmpdir(), "orche-length-bench-"));
   await writeFile(join(dir, "notes.txt"), "ok\n");
-  const faux = fauxProvider({ provider: `bench-${strategy}-${model}-${Math.random().toString(36).slice(2, 8)}`, models: [{ id: "opus-like", reasoning: true, contextWindow: 1_000_000, maxTokens: 128_000 }] });
+  // A unique provider id of fixed length: Pi 1.9.1+ names the provider in the system prompt's `model` section, so an id that
+  // carried the strategy or behaviour name would change the prompt (and the faux token counts) between strategies.
+  const faux = fauxProvider({ provider: `bench-${Math.random().toString(36).slice(2, 10).padEnd(8, "0")}`, models: [{ id: "opus-like", reasoning: true, contextWindow: 1_000_000, maxTokens: 128_000 }] });
   /** The worker requests' message lists, to count requests re-sent unchanged (the summarizer's are not included). */
   const contexts: string[] = [];
   const summarizer = { input: 0, output: 0 };

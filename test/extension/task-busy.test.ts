@@ -57,6 +57,8 @@ describe("the read-only window (guardBusyToolCall)", () => {
       ["bash", undefined], ["powershell", undefined], ["edit", undefined], ["write", undefined], ["ast_rewrite", undefined], ["diagnostics", undefined],
       ["browser_click", undefined], ["generate_image", { annotations: { readOnlyHint: false } }], ["mcp__x__delete", { annotations: { readOnlyHint: true, destructiveHint: true } }],
       ["codemode", { annotations: { readOnlyHint: true }, reachesTools: () => "all" as const }],
+      // Pi 1.10.0's codemode declares reachesTools but returns no tools (its scripts wait for pending namespaces): still blocked.
+      ["codemode", { annotations: { readOnlyHint: true }, reachesTools: () => [] as const }],
     ] as const) {
       const reason = guardBusyToolCall(name, "J1", info as never);
       expect(reason, name).toContain("Blocked while orche J1 runs (read-only window)");
