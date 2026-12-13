@@ -16,7 +16,7 @@ import { CONFIG_FILE, DEFAULT_SINGLE, loadOrcheConfigFile } from "./config.js";
 import { compactSpawnParametersFor, createSpawnTool, type SpawnContext } from "../orchestrator/spawn.js";
 import { DEFAULT_BASH_REVIEW, guardBashReview, registryAccess, type BashReviewSettings } from "./bash-review.js";
 import { applyDefaultBashTimeout, DEFAULT_BASH_TIMEOUT, DEFAULT_DIRECT, defaultTimeoutNote, isBashTimeout, type BashTimeoutSettings, type DirectReadEdit, type DirectSettings } from "./direct.js";
-import { planImageContext } from "../pi/image-context.js";
+import { imageContextLimitsFor, planImageContext } from "../pi/image-context.js";
 import { chooseCacheAnchor, createCacheAnchorState, finishCacheAnchor, resetCacheAnchor, withCacheAnchor } from "../pi/cache-anchor.js";
 import { orcheTaskParameters, WORKER_CAPABILITY_CHANNEL, WorkerPool, type GoneWorker, type WorkerCapabilityAnswer } from "./workers.js";
 import { Type } from "typebox";
@@ -1001,8 +1001,9 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
     pi.on("context", (event, ctx) => {
       // Main's tool images (screenshots) in the same request-local batches as a worker's (image-context.ts): once the images since
       // the last pruning point exceed 8 or 8 MB, older tool images are replaced by a short note down to the newest 4 / 4 MB; user
-      // attachments and the transcript stay as they are. Unchanged (same array) without enough images.
-      const { messages: projected, anchor } = planImageContext(event.messages);
+      // attachments and the transcript stay as they are. Unchanged (same array) without enough images. Requests orche cannot anchor
+      // (not Anthropic Messages) prune at 20 images instead, since each prune there is a full cache miss (imageContextLimitsFor).
+      const { messages: projected, anchor } = planImageContext(event.messages, imageContextLimitsFor(ctx.model?.api));
       chooseCacheAnchor(imageAnchors, anchor);
       // Direct mode, model-driven context (model-context.ts): usage, limit and the largest prunable results above the limit,
       // spaced (never on two requests in a row: the cache entry a note request writes ends in the note and is never read again).

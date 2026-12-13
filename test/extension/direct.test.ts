@@ -193,16 +193,17 @@ describe("main's image context in direct mode", () => {
       return next();
     };
     const h = await harness({
-      mainSteps: [...Array.from({ length: 9 }, () => capture(() => tool("snap", {}))), capture(() => reply("done"))],
+      mainSteps: [...Array.from({ length: 21 }, () => capture(() => tool("snap", {}))), capture(() => reply("done"))],
       orcheSteps: [], mainMode: "direct", extraExtensions: [snapExtension],
     });
     await h.session.prompt("take screenshots");
     const last = seen.at(-1)!;
-    expect(last).toHaveLength(9);
-    // Nine images exceed the ceiling of eight: the request keeps the newest four, the older five carry the note.
-    expect(last.filter(text => text.includes(OMITTED_TOOL_IMAGE))).toHaveLength(5);
-    expect(last.slice(5).every(text => text.includes("image/png"))).toBe(true);
-    // Below the ceiling nothing was touched (eight images in the request before the ninth).
+    expect(last).toHaveLength(21);
+    // The faux API is not Anthropic Messages (no cache anchor), so the ceiling is 20 (UNANCHORED_IMAGE_CONTEXT_LIMITS):
+    // 21 images exceed it, the request keeps the newest four, the older 17 carry the note.
+    expect(last.filter(text => text.includes(OMITTED_TOOL_IMAGE))).toHaveLength(17);
+    expect(last.slice(17).every(text => text.includes("image/png"))).toBe(true);
+    // Below the ceiling nothing was touched (20 images in the request before the 21st).
     expect(seen.at(-2)!.every(text => text.includes("image/png"))).toBe(true);
     // The transcript keeps every image.
     expect(toolResults(h).every(message => textOf(message).includes("image/png"))).toBe(true);

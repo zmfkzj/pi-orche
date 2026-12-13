@@ -7,7 +7,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage as reply, fauxToolCall as call, type FauxResponseStep, type ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { createAssignmentProjector } from "../../src/pi/context-projection.js";
-import { IMAGE_CONTEXT_LIMITS, OMITTED_TOOL_IMAGE, keptImageStart } from "../../src/pi/image-context.js";
+import { IMAGE_CONTEXT_LIMITS, OMITTED_TOOL_IMAGE, UNANCHORED_IMAGE_CONTEXT_LIMITS, imageContextLimitsFor, keptImageStart } from "../../src/pi/image-context.js";
 import { createSession } from "../../src/pi/session-factory.js";
 import { fauxRuntime } from "../helpers/faux.js";
 
@@ -24,7 +24,9 @@ describe("image budget on actual worker provider requests", () => {
   it.each([false, true])("projects every turn with assignment clearing %s; raw state and JSONL stay complete", async withAssignment => {
     const root = await mkdtemp(join(tmpdir(), "orche-image-context-")); roots.push(root);
     const requests: AgentMessage[][] = [];
-    const total = IMAGE_CONTEXT_LIMITS.maxImages + 4;
+    // The faux provider is not Anthropic Messages, so the worker uses the unanchored limits (20 → 4).
+    const LIMITS = UNANCHORED_IMAGE_CONTEXT_LIMITS;
+    const total = LIMITS.maxImages + 4;
     const responses: FauxResponseStep[] = Array.from({ length: total + 1 }, (_, i) => context => {
       requests.push(structuredClone(context.messages));
       return i === total ? reply("done") : reply([
@@ -33,6 +35,8 @@ describe("image budget on actual worker provider requests", () => {
       ], { stopReason: "toolUse" });
     });
     const f = await fauxRuntime(responses);
+    expect(imageContextLimitsFor(f.faux.getModel().api)).toBe(LIMITS);
+    expect(LIMITS).not.toBe(IMAGE_CONTEXT_LIMITS);
     const projector = withAssignment ? createAssignmentProjector() : undefined;
     // Even an explicitly disabled assignment clearer must not disable transport-size hygiene.
     projector?.beginAssignment([], 0, { enabled: false });
@@ -48,9 +52,9 @@ describe("image budget on actual worker provider requests", () => {
     await session.prompt("One long GUI assignment");
     expect(requests).toHaveLength(total + 1);
     requests.forEach((request, index) => {
-      // Batched default: all images up to the ceiling (8), then pruned to 4 and growing again (8 → 4 at the 9th image).
-      expect(imageCount(request)).toBe(index - keptImageStart(Array(index).fill(png.length), IMAGE_CONTEXT_LIMITS));
-      expect(imageCount(request)).toBe(index <= IMAGE_CONTEXT_LIMITS.maxImages ? index : IMAGE_CONTEXT_LIMITS.keepImages + (index - IMAGE_CONTEXT_LIMITS.maxImages - 1));
+      // Batched: all images up to the ceiling (20), then pruned to 4 and growing again (20 → 4 at the 21st image).
+      expect(imageCount(request)).toBe(index - keptImageStart(Array(index).fill(png.length), LIMITS));
+      expect(imageCount(request)).toBe(index <= LIMITS.maxImages ? index : LIMITS.keepImages + (index - LIMITS.maxImages - 1));
       expect(results(request)).toHaveLength(index);
       for (const result of results(request)) {
         expect(request.some(m => m.role === "assistant" && m.content.some(b => b.type === "toolCall" && b.id === result.toolCallId))).toBe(true);
@@ -70,7 +74,7 @@ describe("image budget on actual worker provider requests", () => {
     const resumed = await createSession({ cwd: root, route: f.route, modelRuntime: f.runtime, instructions: "test", tools: [], sessionFile: session.sessionFile });
     sessions.push(resumed);
     await resumed.prompt("Continue from the same record");
-    expect(imageCount(requests.at(-1)!)).toBe(total - keptImageStart(Array(total).fill(png.length), IMAGE_CONTEXT_LIMITS));
+    expect(imageCount(requests.at(-1)!)).toBe(total - keptImageStart(Array(total).fill(png.length), LIMITS));
     expect(imageCount(resumed.messages)).toBe(total);
   });
 });

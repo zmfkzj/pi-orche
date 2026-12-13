@@ -17,6 +17,19 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
  */
 export interface ImageContextLimits { maxImages: number; maxBase64Bytes: number; keepImages?: number; keepBase64Bytes?: number }
 export const IMAGE_CONTEXT_LIMITS = { maxImages: 8, maxBase64Bytes: 8 * 1024 * 1024, keepImages: 4, keepBase64Bytes: 4 * 1024 * 1024 } as const;
+/**
+ * Limits for a request orche cannot give an image cache anchor (every API but Anthropic Messages: cache-anchor.ts marks only that
+ * body). Implicit caches such as Gemini's (CLIProxyAPI `gemini-4-neon-*`) read back only a whole earlier request, so a prune, which
+ * changes the request at the oldest kept image, reads nothing but the system prompt and tools (2026-12-13 session: every one of
+ * the 3 prunes read 8,313 of ~171k tokens, every request between prunes the whole previous prompt). A higher count ceiling makes
+ * prunes rarer; the byte ceiling and the low-water marks stay, so the payload bound is the same. 20, not more: Anthropic models
+ * (also reachable through these APIs) limit each image to 2000 px once a request carries more than 20.
+ */
+export const UNANCHORED_IMAGE_CONTEXT_LIMITS = { maxImages: 20, maxBase64Bytes: 8 * 1024 * 1024, keepImages: 4, keepBase64Bytes: 4 * 1024 * 1024 } as const;
+/** The image limits of a request to `api` (the model's Pi API); without a known API the anchored defaults. */
+export function imageContextLimitsFor(api: string | undefined): ImageContextLimits {
+  return api === undefined || api === "anthropic-messages" ? IMAGE_CONTEXT_LIMITS : UNANCHORED_IMAGE_CONTEXT_LIMITS;
+}
 export const OMITTED_TOOL_IMAGE = "[Earlier tool image omitted from this request to limit payload size. The original remains in session history. Re-read a saved image or take a fresh observation if needed; do not repeat a state-changing action.]";
 
 /**

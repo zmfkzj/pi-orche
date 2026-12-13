@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage as assistant, type ImageContent, type ToolCall, type ToolResultMessage, type ThinkingContent } from "@earendil-works/pi-ai";
 import { createAssignmentProjector } from "../../src/pi/context-projection.js";
-import { IMAGE_CONTEXT_LIMITS, OMITTED_TOOL_IMAGE, keptImageStart, projectImageContext } from "../../src/pi/image-context.js";
+import { IMAGE_CONTEXT_LIMITS, OMITTED_TOOL_IMAGE, UNANCHORED_IMAGE_CONTEXT_LIMITS, imageContextLimitsFor, keptImageStart, projectImageContext } from "../../src/pi/image-context.js";
 
 const user = (text = "continue"): AgentMessage => ({ role: "user", content: text, timestamp: 1 });
 const image = (data = "AAAA"): ImageContent => ({ type: "image", data, mimeType: "image/png" });
@@ -167,6 +167,23 @@ describe("batched tool-image pruning (default 8 → 4 images, 8 MB → 4 MB)", (
     const kept = Array.from({ length: 20 }, (_, n) => (n + 1) - keptImageStart(Array(n + 1).fill(1), limits8to4));
     expect(kept).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 4, 5, 6, 7, 8, 4, 5, 6, 7, 8, 4, 5]);
     expect(IMAGE_CONTEXT_LIMITS).toMatchObject({ maxImages: 8, keepImages: 4, maxBase64Bytes: 8 * 1024 * 1024, keepBase64Bytes: 4 * 1024 * 1024 });
+  });
+
+  it("prunes requests orche cannot anchor (not Anthropic Messages) at 20 images, with the same byte bound and low-water marks", () => {
+    expect(imageContextLimitsFor("anthropic-messages")).toBe(IMAGE_CONTEXT_LIMITS);
+    expect(imageContextLimitsFor(undefined)).toBe(IMAGE_CONTEXT_LIMITS);
+    for (const api of ["openai-completions", "openai-responses", "google-generative-ai"]) expect(imageContextLimitsFor(api)).toBe(UNANCHORED_IMAGE_CONTEXT_LIMITS);
+    expect(UNANCHORED_IMAGE_CONTEXT_LIMITS).toEqual({ maxImages: 20, keepImages: 4, maxBase64Bytes: IMAGE_CONTEXT_LIMITS.maxBase64Bytes, keepBase64Bytes: IMAGE_CONTEXT_LIMITS.keepBase64Bytes });
+    // 2026-12-13 Gemini main session: 300 KB screenshots read 4 per turn. Each start change is a prune (a full miss on Gemini).
+    const prunes = (limits: typeof IMAGE_CONTEXT_LIMITS | typeof UNANCHORED_IMAGE_CONTEXT_LIMITS) => {
+      let count = 0;
+      for (let n = 4; n <= 68; n += 4) if (keptImageStart(Array(n).fill(300_000), limits) !== keptImageStart(Array(n - 4).fill(300_000), limits)) count++;
+      return count;
+    };
+    expect(prunes(IMAGE_CONTEXT_LIMITS)).toBe(12);
+    expect(prunes(UNANCHORED_IMAGE_CONTEXT_LIMITS)).toBe(3);
+    // Bytes still bind first for large screenshots: 1 MB images prune as often as before.
+    for (let n = 1; n <= 40; n++) expect(keptImageStart(Array(n).fill(1024 * 1024), UNANCHORED_IMAGE_CONTEXT_LIMITS)).toBe(keptImageStart(Array(n).fill(1024 * 1024), IMAGE_CONTEXT_LIMITS));
   });
 
   it("equals the rolling window when keep* equal the ceilings (random sizes, the newest image always kept)", () => {
