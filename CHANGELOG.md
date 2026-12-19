@@ -176,6 +176,8 @@
 
 ### Changed
 
+- Clarify errors for ownership paths outside the workspace.
+
 - **Queued follow-ups no longer detach an attached `orche_task`/`orche_task_attach`** (README "Background tasks", docs/tools.md "Follow-ups"): a follow-up (Alt+Enter, RPC `follow_up`) stays in Pi's queue and is delivered after the job's result, as for any other tool call; it no longer makes main end its turn. Only steered input, woken pi-session-bus notes, Esc and `/orche detach` detach. The attach guard refuses only for a waiting steer or note, so queued follow-ups no longer make `orche_task_attach` return at once; steers queued together with follow-ups are still answered first. The `followUp` detach reason is gone (older sessions still render it).
 - **Pi 1.1.0 and host `typebox`**: the `@earendil-works/*` dev dependencies are 1.1.0 and the package imports `typebox` (1.3.27, the version Pi supplies) instead of `@sinclair/typebox` 0.34, which Pi only aliased at runtime: `peerDependencies` names `typebox` as Pi's `docs/packages.md` asks, and tests and type checks now run on the TypeBox generation Pi loads. The `orche_spawn` reason/role unions keep their JSON Schema and are typed as tuples for TypeBox 1.x `Static`.
 - **`read` gives codemode scripts structured results** (`src/tools/read.ts`): it declares Pi's read `outputSchema` and returns `structuredContent`, so `tools.read()` in a codemode script resolves to the image block `{ type, data, mimeType, note }` for images and to the same anchored text the model sees for text, outline and symbol reads. Model-facing content, details and anchor history are unchanged.

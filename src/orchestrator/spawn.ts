@@ -136,7 +136,9 @@ export interface SpawnCall { reason: SpawnReason; workers: { name: string; role:
 export function scopePaths(files: readonly string[], cwd?: string): string[] {
   const paths = [...new Set(files.map(file => {
     const path = normalizeOwnedPath(file.replaceAll("\\", "/").replace(/\/\*\*(?:\/\*)?$/, "/"));
-    if (!path || /[*?\[\]{}]/.test(path) || isAbsolute(file) || /^[A-Za-z]:/.test(file) || path.split("/")[0] === "..")
+    if (isAbsolute(file) || /^[A-Za-z]:/.test(file) || path.split("/")[0] === "..")
+      throw new Error(`Unsupported ownership path ${JSON.stringify(file)}; files must be workspace-relative. Absolute paths and paths outside the workspace are not allowed.`);
+    if (!path || /[*?\[\]{}]/.test(path))
       throw new Error(`Unsupported ownership path ${JSON.stringify(file)}; use concrete files, directory prefixes ending /, or directory/**`);
     return path;
   }))];

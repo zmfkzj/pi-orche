@@ -45,6 +45,13 @@ describe("owned path semantics (unchanged)", () => {
     expect(ownsPath("src/a.ts", "src/a.ts")).toBe(true);
   });
 
+  it("explains the workspace boundary even when the directory suffix is correct", () => {
+    for (const path of ["/project/build/", "C:/project/build/", "../build/"]) {
+      expect(() => scopePaths([path])).toThrow(/workspace-relative.*absolute.*outside/i);
+    }
+    expect(scopePaths(["build/"])).toEqual(["build/"]);
+  });
+
   it("canonicalizes the recursive aliases and leaves exact paths alone without a workspace", () => {
     expect(scopePaths([".archify/", ".archify/**", ".archify/**/*"])).toEqual([".archify/"]);
     // No cwd (SDK callers, ultra's analyst hand-off): no filesystem check, exact path kept.
