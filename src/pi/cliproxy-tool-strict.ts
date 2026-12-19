@@ -18,10 +18,8 @@ interface ProviderModel { provider?: string; api?: string }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** The payload with `strict: null` on each function tool that has no `strict` field, or undefined when nothing changes. */
-export function cliproxyToolStrictPayload(payload: unknown, model: ProviderModel | undefined): unknown | undefined {
-  if (model?.provider?.trim().toLowerCase() !== CPA_PROVIDER || !model.api?.toLowerCase().includes("responses")) return undefined;
-  if (!isRecord(payload) || !Array.isArray(payload.tools)) return undefined;
+function withStrictTools(payload: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!Array.isArray(payload.tools)) return undefined;
   let changed = false;
   const tools = payload.tools.map(tool => {
     if (!isRecord(tool) || tool.type !== "function" || "strict" in tool) return tool;
@@ -29,4 +27,23 @@ export function cliproxyToolStrictPayload(payload: unknown, model: ProviderModel
     return { ...tool, strict: null };
   });
   return changed ? { ...payload, tools } : undefined;
+}
+
+/** The payload with `strict: null` on each function tool that has no `strict` field, or undefined when nothing changes. */
+export function cliproxyToolStrictPayload(payload: unknown, model: ProviderModel | undefined): unknown | undefined {
+  if (model?.provider?.trim().toLowerCase() !== CPA_PROVIDER || !model.api?.toLowerCase().includes("responses")) return undefined;
+  if (!isRecord(payload)) return undefined;
+  const top = withStrictTools(payload);
+  // On models with anchored declarations even the initial tools are in input, not payload.tools.
+  if (!Array.isArray(payload.input)) return top;
+  let input: unknown[] | undefined;
+  for (const [index, item] of payload.input.entries()) {
+    if (!isRecord(item) || item.type !== "additional_tools" || item.role !== "developer") continue;
+    const rewritten = withStrictTools(item);
+    if (rewritten) {
+      input ??= payload.input.slice();
+      input[index] = rewritten;
+    }
+  }
+  return input ? { ...(top ?? payload), input } : top;
 }

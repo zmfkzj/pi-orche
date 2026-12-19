@@ -37,6 +37,24 @@ describe("cliproxyToolStrictPayload", () => {
     expect(out.input).toBe(payload.input);
     expect(payload.tools.every(tool => !("strict" in tool))).toBe(true);
   });
+  it("keeps optional arguments on initial and later developer declarations without top-level tools", () => {
+    const batch = () => ({ role: "developer", type: "additional_tools", tools: piTools() });
+    const user = { ...batch(), role: "user" };
+    const other = { ...batch(), type: "tool_search_output" };
+    const last = batch();
+    last.tools[1]!.strict = false;
+    const payload = { input: [batch(), user, other, last] };
+    const out = cliproxyToolStrictPayload(payload, gpt) as typeof payload;
+    expect(out).not.toHaveProperty("tools");
+    expect(out.input.map(item => item.tools.map(tool => tool.strict))).toEqual([
+      [null, null], [undefined, undefined], [undefined, undefined], [null, false],
+    ]);
+    expect(out.input[1]).toBe(user);
+    expect(out.input[2]).toBe(other);
+    expect(last.tools[0]).not.toHaveProperty("strict");
+    expect(cliproxyToolStrictPayload(out, gpt)).toBeUndefined();
+    expect(cliproxyToolStrictPayload(payload, { ...gpt, provider: "another" })).toBeUndefined();
+  });
   it("keeps an explicit strict value and non-function tools; returns undefined when nothing changes", () => {
     const tools = [{ type: "function", name: "a", strict: true }, { type: "function", name: "b", strict: null }, { type: "custom", name: "c" }];
     expect(cliproxyToolStrictPayload({ tools }, gpt)).toBeUndefined();
