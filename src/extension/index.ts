@@ -1,6 +1,6 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { access } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 import { createEditToolDefinition, createReadToolDefinition, getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type InputEvent, type Skill, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createOrcheTools } from "../tools/index.js";
@@ -395,7 +395,14 @@ export function createOrcheExtension(options: OrcheExtensionOptions = {}) {
     };
     const pool = () => {
       if (!workers) {
+        // Trusted companions may explicitly supply a worker entry point. Never inherit main's extension list
+        // or resolve a companion's path against the worker's (potentially untrusted) working directory.
+        const workerExtensions = new Set<string>();
+        pi.events.emit("orche:worker-extensions", {
+          provide(path: string) { if (typeof path === "string" && isAbsolute(path)) workerExtensions.add(path); },
+        });
         workers = new WorkerPool({
+          companionExtensions: [...workerExtensions],
           controller, ...(options.agentDir ? { agentDir: options.agentDir } : {}),
           skills: knownSkills,
           // Pi's own effective retry settings (global settings.json merged with a trusted project's .pi/settings.json), read for each

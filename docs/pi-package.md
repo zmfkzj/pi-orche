@@ -319,7 +319,9 @@ SDK callers may pass `modelRegistry` to `WorkerPool.execute`. `createOrcheExtens
 
 ### Your extensions in worker sessions (`workerExtensions`)
 
-Worker sessions are built with their own resource loader: orche's tools, guards, compaction and hygiene, the opt-in capability factories (pi-gui, pi-browser, pi-codegraph, SkillCache, session bus) and nothing else. Extensions that main loads from `~/.pi/agent/extensions`, `settings.json` packages or `--extension` do not run there, so a hook that main relies on for its own requests (`context_with_system`, `before_provider_request`, ...) never sees a worker's requests. `workerExtensions` adds local extensions to every worker session orche creates: `orche_task` workers, `orche_spawn` sub-workers (specialists included) and plan advisors.
+Worker sessions use their own resource loader and do not inherit main's extensions. `workerExtensions` adds local extensions to every worker session orche creates: `orche_task` workers, `orche_spawn` sub-workers (specialists included) and plan advisors.
+
+Trusted companion extensions can also supply worker-specific entry points. On pool creation orche emits `orche:worker-extensions` on `pi.events`; listeners call `provide(absolutePath)` synchronously. Only absolute paths are accepted, before the configured paths and deduplicated by path. For example, `oh-my-pi-extensions` supplies its own stateless prompt hook without requiring a user config entry. No companion is required by standalone orche.
 
 - **Format:** 1–8 strings, each a local extension file or directory as Pi's `--extension` takes it; absolute, `~/…` or relative. orche resolves relative entries against the directory of the config file that lists them (`~/.pi/agent` for the user config, `<cwd>/.pi` for a trusted project config), not against the task cwd, and checks that each exists when the file loads. Package sources (`npm:`, `git:`, `https:`) are refused; duplicates (also after resolution) are errors. SDK callers passing `extensionPaths` to `createSession` directly give absolute paths (a relative one resolves against the session cwd).
 - **Loading:** together with the capability factories, through one Pi `DefaultResourceLoader` with discovery off (`noExtensions`, no settings packages, skills, prompts, themes or context files) and the paths as `additionalExtensionPaths`; the session is bound (`session_start`) and its disposal emits `session_shutdown`. A load error fails the session creation with the extension's message, before any model request.
@@ -330,7 +332,7 @@ Example (`~/.pi/agent/orche.config.json`):
 
 ```json
 {
-  "workerExtensions": ["extensions/neon-system-compat.ts"],
+  "workerExtensions": ["extensions/my-worker-hook.ts"],
   "models": { "orchestrator": { "model": "cliproxyapi/claude-opus-5-5-high", "thinking": "high", "extendedContext": true } }
 }
 ```

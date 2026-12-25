@@ -27,7 +27,7 @@ import { composeEssentials, renderReference, renderWorkLog } from "../pi/compact
 import { renderDecisionWorkLog } from "../pi/decision-memory.js";
 import { withExtendedContext } from "../pi/extended-context.js";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { applyProfile, DEFAULT_PROFILE, findProfile, inheritsMain, inheritsMainThinking, isDelegatingMode, LEGACY_STRONG_PROFILE, type DelegatingMode, resolveRoute, resolveSpecialistRoute, tierThinking, UnknownProfileError, type AssignmentModelSource, type AssignmentThinkingSource, type MainMode, type ModelRoute, type SubWorkerModelSource, type SubWorkerThinkingSource, type TierCandidate, type TierSettings } from "../orchestration/routing.js";
+import { applyProfile, DEFAULT_PROFILE, findProfile, inheritsMain, inheritsMainThinking, isDelegatingMode, LEGACY_STRONG_PROFILE, type DelegatingMode, resolveRoute, resolveSpecialistRoute, tierThinking, UnknownProfileError, type AssignmentModelSource, type AssignmentThinkingSource, type MainMode, type ModelRoute, type RouteConfig, type SubWorkerModelSource, type SubWorkerThinkingSource, type TierCandidate, type TierSettings } from "../orchestration/routing.js";
 import { formatModelUse } from "../orchestration/model-use.js";
 import { WorkspaceAudit, type GitlinkChange, type WorkspaceChange } from "../orchestration/workspace.js";
 import { CHANGED_WHILE_QUIET, WorkspaceActivity } from "../orchestration/run/activity.js";
@@ -596,6 +596,8 @@ export interface WorkerPoolOptions {
   stopTimeoutMs?: number;
   /** Receives every task-ledger event (the extension persists each as a session entry). Best effort: a throwing callback is ignored. */
   onLedgerEvent?: (event: LedgerEvent) => void;
+  /** Absolute worker entry points explicitly supplied by trusted companion extensions, fixed for the pool's lifetime. */
+  companionExtensions?: readonly string[];
   /** Ask the session's extensions for an opt-in worker capability (the extension wires it to `pi.events`). */
   capability?: (request: WorkerCapabilityRequest) => WorkerCapabilityAnswer;
   /** Receives every worker that goes away (stop, replacement, shutdown); the extension persists it for successors. Best effort. */
@@ -1051,6 +1053,12 @@ export class WorkerPool {
   private disposed = false;
   private disposal?: Promise<void>;
   constructor(private readonly options: WorkerPoolOptions) {}
+
+  private workerRoutes(routes: RouteConfig): RouteConfig {
+    const companions = this.options.companionExtensions;
+    if (!companions?.length) return routes;
+    return { ...routes, workerExtensions: [...new Set([...companions, ...(routes.workerExtensions ?? [])])] };
+  }
   /** The host's effective Pi `retry` settings for a session (or a sub-worker runner) created now; empty: Pi's defaults. */
   private hostRetry(): { retry?: RetrySettings } {
     const retry = hostRetrySettings(this.options.retry);
@@ -1373,7 +1381,7 @@ export class WorkerPool {
     let config = await discoverOrcheConfig({ cwd: args.cwd, agentDir, projectTrusted: args.projectTrusted, session: { model: sessionModel, thinking: args.thinking } });
     if (!config.single.spawn) return "orche_spawn is off (single.spawn: false in orche.config.json); do the work yourself.";
     const profiled = applyProfile(config.routes, args.profile);
-    config = { ...config, routes: profiled.config };
+    config = { ...config, routes: this.workerRoutes(profiled.config) };
     const isolatedRuntime = await this.options.controller.modelRuntime(args.signal);
     const runtime = args.modelRegistry ? this.inheritedProviders.sync(isolatedRuntime, args.modelRegistry) : isolatedRuntime;
     const warnings: string[] = [];
@@ -1525,7 +1533,7 @@ export class WorkerPool {
       const where = requestMode?.source === "one-shot" ? "the one-shot request's --profile" : requestMode?.source === "task" ? `pinned to task ${requestMode.by}` : "the session's profile (/orche mode <mode> --profile)";
       throw new UnknownProfileError(error.profile, error.known, `${where}; ${describeSource(config.source)}`);
     }
-    config = { ...config, routes: profiled.config };
+    config = { ...config, routes: this.workerRoutes(profiled.config) };
     // A one-shot request's --effort (docs/orchestrator.md 14.5): this assignment's baseline thinking (below, after the route), and main's
     // thinking for the tiers that name main's (`thinking: "main"`, `{ "model": "main" }`); routes and tiers themselves stay as configured.
     const effort = requestMode?.source === "one-shot" ? requestMode.effort : undefined;

@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { fauxProvider, type FauxResponseStep } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, type FauxResponseStep } from "@earendil-works/pi-ai";
 import { AgentManager } from "../../src/agent/agent-manager.js";
 import { OrcheController } from "../../src/extension/controller.js";
 import { discoverOrcheConfig, loadOrcheConfigFile, resolveWorkerExtensions } from "../../src/extension/config.js";
@@ -116,6 +116,31 @@ describe("workerExtensions: orche_task workers", () => {
     expect(seen).toEqual([true, true]);
     expect(spawned.mock.calls[0]![0].extensionPaths).toEqual([files.marker]);
     expect(spawned.mock.calls[0]![0].extensionFactories).toBeUndefined();
+  });
+
+  it("loads explicit companion entries once alongside configured paths, never resolving a relative offer", async () => {
+    const spawned = vi.spyOn(AgentManager.prototype, "spawn");
+    const seen: boolean[] = [];
+    const offers = ["./untrusted.ts"];
+    const h = await createHarness({
+      mainSteps: [tool("orche_task", { role: "answer", request: "Say hello", wait: true }), fauxAssistantMessage("Done")],
+      orcheSteps: observed([answer()], seen),
+      extraExtensions: [pi => {
+        pi.events.on("orche:worker-extensions", event => {
+          const { provide } = event as { provide(path: string): void };
+          for (const path of offers) provide(path);
+        });
+      }],
+    });
+    opened.push(h);
+    const files = await writeExtensions(h.agentDir);
+    offers.push(files.marker, files.marker);
+    const configured = join(h.agentDir, "extensions/configured.ts");
+    await writeFile(configured, "export default function () {}\n");
+    await writeFile(join(h.agentDir, "orche.config.json"), JSON.stringify({ routes: {}, default: { model: h.orche.route.model }, workerExtensions: [configured] }));
+    await h.session.prompt("Say hello");
+    expect(seen).toEqual([true]);
+    expect(spawned.mock.calls[0]![0].extensionPaths).toEqual([files.marker, configured]);
   });
 
   it("without the setting no user extension reaches the worker (as before)", async () => {

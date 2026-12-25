@@ -130,10 +130,10 @@ Workers automatically use **all providers in the running Pi session**: built-ins
 
 ### Your extensions in workers (`workerExtensions`)
 
-Worker sessions (`orche_task` workers, `orche_spawn` sub-workers and plan advisors) load **no** user extension by default: your `~/.pi/agent/extensions` and installed packages stay in main. To run a local extension in every worker session too, for example a request-compatibility hook that rewrites the system prompt in `context_with_system` for one provider, list it in `orche.config.json`:
+Worker sessions (`orche_task` workers, `orche_spawn` sub-workers and plan advisors) do not inherit main's installed extensions. A trusted companion can explicitly supply its own worker entry point (the `oh-my-pi-extensions` prompt compatibility hook does this automatically). To run an additional local hook in every worker session, list it in `orche.config.json`:
 
 ```json
-{ "workerExtensions": ["extensions/neon-system-compat.ts"] }
+{ "workerExtensions": ["extensions/my-worker-hook.ts"] }
 ```
 
 Entries (1–8) are local extension files or directories: absolute, `~/…`, or relative to the directory of the config file that lists them (so `extensions/x.ts` in `~/.pi/agent/orche.config.json` is `~/.pi/agent/extensions/x.ts`, whatever the task cwd). Package sources (`npm:`, `git:`, URLs) are refused; name the installed file instead. A listed path that does not exist makes the config invalid (`/orche doctor` shows it), and an extension that fails to load fails the worker before any model request, so a worker never runs silently without it. The extensions are trusted code with the worker's own event handlers (requests, tools, session lifecycle); their tools are not added to the worker's tool set. A reused worker is replaced by a fresh one, briefed from its transcript, when the list changes. Details: [docs/pi-package.md](docs/pi-package.md#your-extensions-in-worker-sessions-workerextensions).
