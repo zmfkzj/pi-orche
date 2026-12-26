@@ -19,7 +19,7 @@ import { checkBashWrites } from "../orchestration/bash-writes.js";
 import { resolveRunLimits } from "../orchestration/limits.js";
 import { COMPLETION_WAIT_LINE, type CompletionWait } from "../orchestration/completion-wait.js";
 import { taskWorkerInstructions } from "../orchestration/prompts.js";
-import { orchestrationResultSchemas, requirementDefinitions, requirementIds, requiredChecklistError, type Ambiguity, type ChecklistItem } from "../orchestration/result-schemas.js";
+import { checklistLinks, orchestrationResultSchemas, requirementDefinitions, requirementIds, requiredChecklistError, type Ambiguity, type ChecklistItem, type ChecklistLink } from "../orchestration/result-schemas.js";
 import { createTaskPlanTool, renderTaskPlan, type TaskPlan } from "../tools/task-plan.js";
 import { configureTaskWorkflow, enableTaskWorkflow, hostRetrySettings, type CompactionStats, type TaskCompaction } from "../pi/session-factory.js";
 import { DEFAULT_WORKER_COMPACTION, resolveCompaction, type WorkerCompactionSettings } from "../pi/compaction-policy.js";
@@ -48,6 +48,7 @@ import { createRunRecord, pruneRecordsOnce, resolveRecords, workerSessionFile, t
 import type { InjectedMessage, Outcome, SteerReceipt } from "../agent/agent-handle.js";
 import { ExtendableDeadline, extensionEvent, formatExtensionProgress, formatExtensionSummary, formatObservation, waitExtendable, withNotExtended, type DeadlineExtension, type ProgressSample, type WaitObservation } from "../orchestration/run/extension.js";
 import { createAssignmentProjector, type ContextClearedStats } from "../pi/context-projection.js";
+import { IMPLEMENT_CONTRACT } from "../single/contract.js";
 import { originalRequestOf, planProgress, recordFailure, recordHandoff, recordPlan, recordResult, renderLedgerForWorker, renderLedgerSummary, renderResumeBriefing, renderTimeoutResume, startLedger, type LedgerEvent, type TaskLedger } from "../single/ledger.js";
 import { verifierOriginalBlock } from "../orchestration/handoff-evidence.js";
 import { appendSplitLog } from "../orchestrator/split-log.js";
@@ -187,6 +188,8 @@ export interface TaskDetails {
   /** `provider/model` → responses of this assignment, as the provider answered them (absent before the first response). */
   models?: Record<string, number>;
   checklist?: ChecklistItem[];
+  /** Assignment-local tool matches for the implement worker's self-reported checks. */
+  verification?: ChecklistLink[];
   /** Requirements the worker reported as ambiguous, with the reading it implemented. */
   ambiguities?: Ambiguity[];
   plan?: TaskPlan;
@@ -982,7 +985,7 @@ export function assignmentPrompt(args: Pick<TaskParameters, "role" | "request" |
     explore: 'Investigate independently, read source and reproduce. DO NOT EDIT. Report findings with concrete evidence and optionally data.cause. report_result {kind:"explore",summary,data:{cause,evidence}}.',
     answer: `Strictly read-only.${ultra ? " Run the Ultra mode stages below (sub-workers of a read-only task are read-only too)." : mdsd ? " Follow the MDSD search policy below: first decide whether diversified search pays (sub-workers of a read-only task are read-only too)." : args.orchestrate ? " First decide whether to split the question (Orchestration below; sub-workers of a read-only task are read-only too)." : ""} Inspect relevant files and provide an evidence-backed answer, concrete code references and explanations. Never change files.${workflow ? " Settle ambiguous readings from the Original request and the instructions or sources it names as authoritative, and check the answer against every requirement before reporting: you own its correctness, and main does not review or correct it afterwards. A question only the user can decide goes in data.unresolved, not into a guessed answer." : ""} report_result {kind:"answer",summary:FULL_EVIDENCED_ANSWER,data:{evidence${workflow ? ',checklist:[{id:"R1",status:"met" or "unmet" or "partial",evidence:"concrete evidence"}],unresolved:["a decision only the user can make"]' : ""}${split}}}.${workflow ? " Checklist is required when the request contains R-ids; unresolved may be omitted when there is none." : ""}`,
     implement: workflow
-      ? `Own the task end to end${ultra ? " as its ultra orchestrator (Ultra mode below): the candidates implement, you" : mdsd ? " as its MDSD orchestrator (MDSD search policy below): explorers search, you judge and implement; first decide whether diversified search pays, then" : args.orchestrate ? " as its orchestrator: first decide whether to split it (Orchestration below), then" : ": first"} analyse the requirements and create the Task DAG with task_plan, covering every requirement id. If a requirement can be read more than one way with observably different behaviour, settle it from the Original request text and the instructions, documents or policies the request names as authoritative: choose the reading closest to them, implement it, and report it in data.ambiguities; a conflict those sources cannot settle and only the user can decide also goes in data.unresolved. Then execute nodes sequentially in dependency order, updating statuses, implementing completely, adding or updating tests, running the project's relevant checks and iterating until they pass, preserving unrelated changes. Before reporting, check the result yourself against every requirement and the Original request (outputs that git does not track included) and correct what falls short within this assignment: you own acceptance, and main neither intervenes while you run nor reviews or corrects your result afterwards. Write scope: ${scope}. Finish with report_result {kind:"implement",summary,data:{status:"done" or "blocked",reason,evidence:[checks],checklist:[{id:"R1",status:"met" or "unmet" or "partial",evidence:"concrete evidence",verifiedBy:"test name or check command that asserts this requirement's acceptance and passed"}],ambiguities:[{id:"R2",readings:["reading A","reading B"],chosen:"reading A"}],unresolved:["a decision only the user can make"]${split}}}. Checklist is required when the request contains R-ids; every met item needs verifiedBy, otherwise report it partial. ambiguities and unresolved may be omitted when there are none.`
+      ? `Own the task end to end${ultra ? " as its ultra orchestrator (Ultra mode below): the candidates implement, you" : mdsd ? " as its MDSD orchestrator (MDSD search policy below): explorers search, you judge and implement; first decide whether diversified search pays, then" : args.orchestrate ? " as its orchestrator: first decide whether to split it (Orchestration below), then" : ": first"} analyse the requirements and create the Task DAG with task_plan, covering every requirement id. ${IMPLEMENT_CONTRACT} Then execute nodes sequentially in dependency order, updating statuses, implementing unblocked work completely, adding or updating tests, running the project's relevant checks and iterating until they pass, preserving unrelated changes. Before reporting, check the result yourself against every requirement and the Original request (outputs that git does not track included) and correct what falls short within this assignment: you own acceptance, and main neither intervenes while you run nor reviews or corrects your result afterwards. Write scope: ${scope}. Finish with report_result {kind:"implement",summary,data:{status:"done" or "blocked",reason,evidence:[checks],checklist:[{id:"R1",status:"met" or "unmet" or "partial",evidence:"concrete evidence",verifiedBy:"a passing check of the agreed behavior in this assignment: bash: <exact command up to 400 characters> or a displayed Tn alone. Never include secrets. A test name alone is self-report only"}],ambiguities:[{id:"R2",readings:["reading A","reading B"],chosen:"reading A"}],unresolved:["a decision only the user can make"]${split}}}. Checklist is required when the request contains R-ids; every met item needs verifiedBy, otherwise report it partial. ambiguities and unresolved may be omitted when there are none.`
       : `Implement completely, preserving unrelated changes. Write scope: ${scope}. Run local checks on touched files. report_result {kind:"implement",summary,data:{status:"done" or "blocked",reason,evidence:[checks]}}.`,
     "game-asset": `Game asset production. Create or modify game assets (sprites, sprite sheets/atlases, tilesets, textures, icons/UI art, 3D models, animations, VFX, SFX/music, fonts, and their engine import/metadata files) inside the write scope ${scope}. First detect the engine and the project's conventions (Unity .meta, Godot .import/.tres, Unreal, Phaser/Pixi atlas JSON; existing naming, folder layout, resolution/pixels-per-unit, palette, pivot/origin, power-of-two, compression). Produce assets with locally available tools via bash (check command -v first: ImageMagick, Inkscape, Blender --background with Python, Aseprite --batch, ffmpeg, sox, Python Pillow/numpy, or hand-written SVG/procedural scripts); keep reusable generator scripts with the assets when the project has a place for them, and leave no temp files in the workspace. Never hand-fabricate binary bytes. Verify every output is valid (identify/file/ffprobe/blender), and view raster outputs or rendered previews with the read tool. Do not download third-party assets unless the request allows it; record source and license when you do. report_result {kind:"game-asset",summary,data:{status:"done" or "blocked",reason,outputs:[{path,type,spec}],evidence:[checks]}}. spec is a descriptive string.`,
     video: `Video production. Plan and produce video deliverables inside the write scope ${scope}: script/storyboard/shot list, editing and compositing, motion graphics (code-based such as Remotion, Motion Canvas or manim when the project uses them), subtitles (SRT/VTT), audio mixing and loudness normalization, thumbnails and final encodes. Use locally available tools via bash (check command -v first: ffmpeg/ffprobe, the project's own video tooling, Python, ImageMagick, sox). Render a short draft before long renders; make final encode settings explicit (container, video codec, resolution, fps, CRF/bitrate, pixel format, audio codec/sample rate, loudness target). Verify every output with ffprobe (duration, streams, resolution, fps) and inspect extracted frames with the read tool. Leave no intermediate files in the workspace unless requested. report_result {kind:"video",summary,data:{status:"done" or "blocked",reason,outputs:[{path,type,spec}],evidence:[checks]}}. spec is a descriptive string.`,
@@ -1150,8 +1153,11 @@ export class WorkerPool {
     if (round) return round;
     if (!["implement", "answer"].includes(kind)) return undefined;
     const ids = worker.singleWorkflow ? worker.requirementIds ?? [] : [];
-    const checklistError = ids.length || (data && typeof data === "object" && "checklist" in data) ? requiredChecklistError(ids, data, kind === "implement" && ids.length > 0) : undefined;
-    if (checklistError) return checklistError;
+    if (ids.length || (data && typeof data === "object" && "checklist" in data)) {
+      const ledger = worker.singleWorkflow && kind === "implement" ? evidenceLedgerOf(this.manager!.session(worker.id)) : undefined;
+      const error = requiredChecklistError(ids, data, kind === "implement" && ids.length > 0, ledger);
+      if (error) return error;
+    }
     // Phase thinking policy gate: a success report needs the Task DAG's integration done at the baseline (partial/blocked passes).
     if (!worker.singleWorkflow) return undefined;
     try { return reportGateError(this.manager!.session(worker.id), kind, data); } catch { return undefined; }
@@ -2343,7 +2349,7 @@ export class WorkerPool {
         ...(extra.summary ? { summary: extra.summary } : {}),
         ...(extra.failure ? { failure: extra.failure } : {}),
         ...(status === "cancelled" && this.options.controller.cancelledByUser ? { cancelledByUser: true } : {}),
-        outcome: { status: details.status, requests: details.requests, durationMs: details.durationMs, model: details.model, thinking: details.thinking, ...(details.models ? { models: { ...details.models } } : {}), modelSource, thinkingSource, checklist: details.checklist, plan: details.plan, compactions: details.compactions, ...(details.rereads ? { rereads: details.rereads } : {}), ...(details.summaryBudget ? { summaryBudget: details.summaryBudget } : {}), warnings: details.warnings, ...(details.split ? { split: details.split } : {}), ...(details.thinkingPolicy ? { thinkingPolicy: details.thinkingPolicy } : {}), ...(details.mode ? { mode: details.mode } : {}), ...(details.ultra ? { ultra: details.ultra } : {}), ...(details.mdsd ? { mdsd: details.mdsd } : {}) },
+        outcome: { status: details.status, requests: details.requests, durationMs: details.durationMs, model: details.model, thinking: details.thinking, ...(details.models ? { models: { ...details.models } } : {}), modelSource, thinkingSource, checklist: details.checklist, verification: details.verification, plan: details.plan, compactions: details.compactions, ...(details.rereads ? { rereads: details.rereads } : {}), ...(details.summaryBudget ? { summaryBudget: details.summaryBudget } : {}), warnings: details.warnings, ...(details.split ? { split: details.split } : {}), ...(details.thinkingPolicy ? { thinkingPolicy: details.thinkingPolicy } : {}), ...(details.mode ? { mode: details.mode } : {}), ...(details.ultra ? { ultra: details.ultra } : {}), ...(details.mdsd ? { mdsd: details.mdsd } : {}) },
         workspace: { changes: details.changes, otherChanges: details.otherChanges, ...(details.unaudited ? { unaudited: details.unaudited } : {}), ...(details.submodules ? { submodules: details.submodules } : {}), ...(details.headMoved ? { headMoved: details.headMoved } : {}) },
         ...(details.git ? { git: details.git } : {}),
         ...(retired.length ? { retired } : {}),
@@ -2583,11 +2589,17 @@ export class WorkerPool {
       const data = dataOf(outcome.result.data);
       if (ultraRun) ultraDone = data.status !== "blocked" && dataOf(data.ultra).stage === "complete";
       const checklist = Array.isArray(data.checklist) ? data.checklist as ChecklistItem[] : undefined;
+      const verification = singleWorkflow && args.role === "implement" && checklist ? checklistLinks(checklist, evidenceLedgerOf(activeSession)) : undefined;
       const checklistLines: string[] = [];
       if (checklist) {
         const unmet = checklist.filter(item => item.status !== "met");
         const verified = checklist.filter(item => item.status === "met" && item.verifiedBy).length;
         checklistLines.push(`Checklist (worker self-report; report it as such): ${checklist.length - unmet.length}/${checklist.length} met, ${verified} with a named passing check${unmet.length ? `; unmet: ${unmet.map(item => `${item.id} (${item.status}: ${item.evidence})`).join("; ")}` : ""}`);
+        if (verification?.length) {
+          const linked = verification.filter(link => link.status === "linked");
+          const unlinked = verification.filter(link => link.status !== "linked").map(link => link.id);
+          checklistLines.push(`Check execution (not coverage): ${linked.length}/${verification.length} linked to successful tool calls${linked.length ? ` (${linked.map(link => `${link.id}: ${link.ref}`).join(", ")})` : ""}.${unlinked.length ? ` Unverified self-report only: ${unlinked.join(", ")}; do not present those checks as confirmed.` : ""}`);
+        }
         const ambiguities = Array.isArray(data.ambiguities) ? data.ambiguities as Ambiguity[] : [];
         if (ambiguities.length) {
           checklistLines.push(`Ambiguities resolved by the worker: ${ambiguities.map(item => `${item.id ?? "?"}: chose "${item.chosen}" over ${item.readings.filter(reading => reading !== item.chosen).map(reading => `"${reading}"`).join(", ")}`).join("; ")}`);
@@ -2596,7 +2608,9 @@ export class WorkerPool {
         if (singleWorkflow) {
           const previous = meta.unmetStreak ?? new Map<string, number>();
           meta.unmetStreak = new Map(unmet.filter(item => meta.requirementDefinitions?.has(item.id)).map(item => [item.id, (previous.get(item.id) ?? 0) + 1]));
-          for (const [id, count] of meta.unmetStreak) if (count >= 2) checklistLines.push(`Note: ${id} unmet in ${count} consecutive assignments of ${meta.id}; hand only the unmet items to a NEW worker (omit worker${ledger ? `, keep task "${ledger.taskId}"` : ""}) with their requirements and the relevant context (counted from the worker's own checklists, not from a review).`);
+          // A missing user decision cannot be resolved by retrying with a different worker.
+          const waitingForDecision = args.role === "implement" && data.status === "blocked" && Array.isArray(data.unresolved) && data.unresolved.length > 0;
+          for (const [id, count] of meta.unmetStreak) if (count >= 2 && !waitingForDecision) checklistLines.push(`Note: ${id} unmet in ${count} consecutive assignments of ${meta.id}; hand only the unmet items to a NEW worker (omit worker${ledger ? `, keep task "${ledger.taskId}"` : ""}) with their requirements and the relevant context (counted from the worker's own checklists, not from a review).`);
         }
       } else meta.unmetStreak = new Map();
       if (ledger) {
@@ -2611,7 +2625,7 @@ export class WorkerPool {
       const roster = this.roster();
       const gitLines = gitReport ? formatGitReport(gitReport) : [];
       const details: TaskDetails = {
-        worker: meta.id, role: args.role, status: typeof data.status === "string" ? data.status : outcome.status, ...(meta.model ? { model: meta.model, modelSource, thinkingSource } : {}), ...workflowDetails(), ...(orchestrating && splitOf(data) ? { split: splitOf(data)! } : {}), ...(checklist ? { checklist } : {}), ...(Array.isArray(data.ambiguities) && data.ambiguities.length ? { ambiguities: data.ambiguities as Ambiguity[] } : {}), durationMs, startedAt: started, finishedAt, deadline: deadlineInfo, requests, ...changeReport, roster,
+        worker: meta.id, role: args.role, status: typeof data.status === "string" ? data.status : outcome.status, ...(meta.model ? { model: meta.model, modelSource, thinkingSource } : {}), ...workflowDetails(), ...(orchestrating && splitOf(data) ? { split: splitOf(data)! } : {}), ...(checklist ? { checklist } : {}), ...(verification?.length ? { verification } : {}), ...(Array.isArray(data.ambiguities) && data.ambiguities.length ? { ambiguities: data.ambiguities as Ambiguity[] } : {}), durationMs, startedAt: started, finishedAt, deadline: deadlineInfo, requests, ...changeReport, roster,
         ...(retired.length ? { retired } : {}), ...(concurrent ? { concurrentSessions: concurrent.activity } : {}), ...(gitReport ? { git: gitReport } : {}), ...extensionDetails(), ...(record ? { record: record.dir } : {}),
         ...contextDetails(), ...ledgerDetails(), ...outcomeDetails(), ...observationDetails(), ...(unbounded ? { completionWait: "unbounded" as const } : {}),
       };

@@ -54,6 +54,36 @@ describe("single-workflow task delegation", () => {
     expect(result.details.checklist).toEqual(checklist());
     expect(result.details.requests).toBe(3);
   });
+  it("repairs a failed check citation before accepting the report and links the successful retry in run.json", async () => {
+    const cite = (verifiedBy: string) => tool("report_result", { kind: "implement", summary: "checked", data: {
+      status: "done", checklist: [{ ...checklist()[0], verifiedBy }],
+    } });
+    const { execute } = await fixture([
+      tool("bash", { command: "exit 1" }), cite("bash: exit 1"),
+      context => {
+        expect(JSON.stringify(context.messages.at(-1))).toContain("R1 (failed_call)");
+        return tool("bash", { command: "test -s greeting.txt" });
+      },
+      cite("bash: test -s greeting.txt"),
+    ], true);
+    const result = await execute();
+    const links = [{ id: "R1", ref: "T2", status: "linked" }];
+    expect(result.details.verification).toEqual(links);
+    expect(result.text).toContain("1/1 linked to successful tool calls (R1: T2)");
+    const run = JSON.parse(await readFile(join(result.details.record!, "run.json"), "utf8"));
+    expect(run.outcome.verification).toEqual(links);
+  });
+  it("does not recommend switching workers to guess a missing user decision", async () => {
+    const question = "Should greet(null) throw or return a default?";
+    const blocked = () => tool("report_result", { kind: "implement", summary: "Need contract", data: {
+      status: "blocked", reason: question, unresolved: [question], checklist: checklist("unmet"),
+    } });
+    const { execute } = await fixture([blocked(), blocked()]);
+    await execute();
+    const result = await execute({ worker: "W1" });
+    expect(result.text).toContain(`follow up with the same worker — ${question}`);
+    expect(result.text).not.toContain("hand only the unmet items to a NEW worker");
+  });
   it("warns after two consecutive unmet/partial reports and resets after met", async () => {
     const { execute } = await fixture([report("unmet"), report("partial"), report("met"), report("unmet"), report("unmet")]);
     expect((await execute()).text).not.toContain("consecutive assignments");
@@ -81,6 +111,8 @@ describe("single-workflow task delegation", () => {
     ]);
     const result = await execute();
     expect(result.text).toContain("Checklist (worker self-report; report it as such): 1/1 met, 1 with a named passing check");
+    expect(result.details.verification).toEqual([{ id: "R1", status: "unlinked" }]);
+    expect(result.text).toContain("Unverified self-report only: R1");
     expect(result.text).toContain('Ambiguities resolved by the worker: R1: chose "count identical content once" over "keep duplicates in the denominator"');
     expect(result.text).toContain("Note: these readings are the worker's own resolution; report them as such and do not re-judge them yourself. A different reading goes to the same worker only when the user asks for it.");
     expect(result.text).toContain("unresolved: [\"whether audit images may join the reference bank is the user's decision\"]");

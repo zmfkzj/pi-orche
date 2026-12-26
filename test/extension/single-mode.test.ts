@@ -5,20 +5,19 @@ import { fauxAssistantMessage as reply } from "@earendil-works/pi-ai";
 import { delegationRules } from "../../src/extension/mode.js";
 import { createHarness, tool } from "./harness.js";
 
-// Literal snapshot of the lean direct rule (2026-12-07, docs/direct-mode.md): direct mode's whole orche-delegation section.
+// Literal snapshot of direct's path and pre-edit contract rules (docs/direct-mode.md).
 // Do not derive these snapshots from the implementation under test; a change here changes every direct request's prompt.
-const PRE_CHANGE_RULES = {
-  direct: "orche mode: direct. You may edit user-requested paths outside the cwd, including absolute and ../ paths; workers' workspace confinement does not apply to you, and OS permissions and other policies still apply.",
-} as const;
+const DIRECT = "orche mode: direct. You may edit user-requested paths outside the cwd, including absolute and ../ paths; workers' workspace confinement does not apply to you, and OS permissions and other policies still apply. Before dependent edits, if plausible readings differ materially in external behavior or a required interface lacks exact names, check the request, authoritative docs and consumers. Use a distinguishing input → expected output or example call. Ask one focused question with options only for user decisions, not routine work or free design choices. Unattended or told not to ask, state a safe assumption or blocker. Never assume permission. Turn the agreed example into a regression test.";
 
 
 describe("single mode does the work", () => {
-  it.each(["direct"] as const)("keeps %s rules byte-identical to the lean snapshot", mode => {
-    expect(delegationRules(mode, { spawn: false })).toBe(PRE_CHANGE_RULES[mode]);
-    expect(delegationRules(mode, { spawn: false }).length).toBeLessThan(260);
+  it("keeps direct's targeted contract check under one kilobyte with both spawn settings", () => {
+    const mode = "direct";
+    expect(delegationRules(mode, { spawn: false })).toBe(DIRECT);
+    expect(Buffer.byteLength(delegationRules(mode, { spawn: false }))).toBeLessThan(720);
     // single.spawn on (default): one condensed split rule for main's own orche_spawn, nothing else.
-    expect(delegationRules(mode)).toBe(`${PRE_CHANGE_RULES[mode]} orche_spawn runs sub-workers in parallel: use it only for two or more independent, substantial parts that write disjoint files (or a fresh verifier the user asked for); otherwise do the work yourself, and check what they changed.`);
-    expect(delegationRules(mode).length).toBeLessThan(500);
+    expect(delegationRules(mode)).toBe(`${DIRECT} orche_spawn runs sub-workers in parallel: use it only for two or more independent, substantial parts that write disjoint files (or a fresh verifier the user asked for); otherwise do the work yourself, and check what they changed.`);
+    expect(Buffer.byteLength(delegationRules(mode))).toBeLessThan(1000);
   });
 
   it("requires requirements refinement and one end-to-end assignment without stopping for a mode switch", () => {

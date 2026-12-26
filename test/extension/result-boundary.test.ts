@@ -21,6 +21,10 @@ const KEPT = [
   "user follow-ups go to the SAME worker (pass its id in `worker`)",
   "A requirement the worker itself reported unmet or partial, or a blocked report, is remaining work, not a verdict of yours",
   "passing its reported items and evidence unchanged, without a diagnosis of your own",
+  "relay the worker's question, example and options instead of reviewing or deciding it yourself",
+  "Wait for the user's answer, then resume the SAME worker with that answer and the affected R-lines revised to capture it",
+  "If questions are disallowed or nobody can reply, report the blocker without asking or retrying",
+  "This clarification takes priority over the following reassignment rule",
   "When a requirement remains unmet or partial in 2 consecutive REPORTED results of that worker, hand ONLY the unmet items to a NEW worker",
   "A timeout is not an unmet result and never counts towards that rule: continue a timed-out assignment with the SAME worker and task",
   "a worker that is gone (/orche stop, a reload or session switch, a capability or mode change) is continued by a NEW worker briefed from its transcript",
@@ -58,8 +62,14 @@ describe("main reports results; the worker owns acceptance (every delegating mod
 
 const request = "Intent/Purpose: x\nR1: y\nOriginal request\nz";
 const IMPLEMENT_DUTIES = [
-  "settle it from the Original request text and the instructions, documents or policies the request names as authoritative: choose the reading closest to them, implement it, and report it in data.ambiguities",
+  "settle it from the Original request text and the instructions, documents or policies the request names as authoritative; check existing consumers and tests too",
+  "If settled, implement the supported reading and report it in data.ambiguities when readings competed",
+  "If only the user can decide, leave dependent work untouched and finish independent work where possible",
+  'Report data.status "blocked" with the example and options in data.reason',
+  "List missing required names in data.unresolved",
   "a conflict those sources cannot settle and only the user can decide also goes in data.unresolved",
+  "Mark affected checklist items partial or unmet with evidence; do not claim a chosen reading",
+  "When questions are allowed, phrase the reason as one focused question for main to relay and resume you with the answer",
   "running the project's relevant checks and iterating until they pass",
   "Before reporting, check the result yourself against every requirement and the Original request (outputs that git does not track included) and correct what falls short within this assignment",
   "you own acceptance, and main neither intervenes while you run nor reviews or corrects your result afterwards",
@@ -77,6 +87,7 @@ describe("the delegated assignment carries the verification main no longer does"
     for (const orchestrate of [true, false]) {
       const implement = assignmentPrompt({ role: "implement", request, mainMode: mode, orchestrate }, []);
       for (const duty of IMPLEMENT_DUTIES) expect(implement).toContain(duty);
+      expect(implement).not.toContain("choose the reading closest to them, implement it");
       const answer = assignmentPrompt({ role: "answer", request, mainMode: mode, orchestrate }, []);
       for (const duty of ANSWER_DUTIES) expect(answer).toContain(duty);
       expect(answer).toContain("Never change files.");

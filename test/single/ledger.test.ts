@@ -111,7 +111,7 @@ describe("task ledger", () => {
     }
     const text = renderLedgerForWorker(ledger);
     expect(text.length).toBeLessThanOrEqual(LEDGER_LIMITS.workerChars);
-    expect(text).toContain("Requirements of assignment a5 (the latest when rendered), last reported status:\n- R1 [met; verified by: npm test] task 5 done\n- R2 [partial] task 5 tested");
+    expect(text).toContain("Requirements of assignment a5 (the latest when rendered), last reported status:\n- R1 [met; worker-reported check: npm test] task 5 done\n- R2 [partial] task 5 tested");
     expect(text).toContain("Earlier original request(s) from the user (2 more not shown):");
     expect(text).toContain("[a1] request 1 ");
     expect(text).toContain("[a4] request 4 ");

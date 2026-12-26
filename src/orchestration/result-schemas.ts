@@ -2,6 +2,8 @@ import { Type, type TSchema } from "typebox";
 import { Value } from "typebox/value";
 import { formatSchemaErrors } from "./schema-errors.js";
 import type { ResultDataSchema } from "../agent/agent-handle.js";
+import type { EvidenceLedger } from "../pi/tool-evidence.js";
+import { WRITE_TOOLS } from "./ownership.js";
 
 /** `data` of a backlog_proposal RESULT. */
 export const proposalSchema = Type.Object({
@@ -51,7 +53,34 @@ export function requirementDefinitions(request: string): Map<string, string> {
   return definitions;
 }
 export function requirementIds(request: string): string[] { return [...requirementDefinitions(request).keys()]; }
-export function requiredChecklistError(ids: readonly string[], data: unknown, requireVerification = false): string | undefined {
+export interface ChecklistLink {
+  id: string;
+  status: "linked" | "unlinked" | "failed_call" | "invalid_citation";
+  ref?: string;
+}
+
+/** Check execution, not the truth of a claim. No fuzzy path matches, command execution, or copying tool arguments into results.
+ * Explicit citations must resolve. Older test names remain valid self-reports, not evidence that a check ran. */
+export function checklistLinks(items: readonly ChecklistItem[], ledger: EvidenceLedger): ChecklistLink[] {
+  const commands = new Map<string, string>();
+  const calls = new Map(ledger.calls.map(call => [call.ref, call]));
+  for (const call of ledger.calls) {
+    if (call.name === "bash" && call.target && !call.targetTruncated) commands.set(call.target, call.ref);
+  }
+  return items.filter(item => item.status === "met").map(({ id, verifiedBy }) => {
+    const text = verifiedBy?.trim() ?? "";
+    const ref = /^(T\d+)$/.exec(text)?.[1] ?? /^\[orche ref (T\d+)\]$/.exec(text)?.[1];
+    const explicit = text.startsWith("bash:");
+    const command = explicit ? text.slice(5).trim() : text;
+    const call = calls.get(ref ?? commands.get(command) ?? "");
+    if (!call || (ref && !ledger.tag)) return { id, status: ref || explicit ? "invalid_citation" : "unlinked" };
+    if (call.isError) return { id, ref: call.ref, status: "failed_call" };
+    if (WRITE_TOOLS.has(call.name) || call.name === "orche_adopt" || call.name === "orche_spawn") return { id, status: "invalid_citation" };
+    return { id, ref: call.ref, status: "linked" };
+  });
+}
+
+export function requiredChecklistError(ids: readonly string[], data: unknown, requireVerification = false, ledger?: EvidenceLedger): string | undefined {
   const checklist = (data as { checklist?: ChecklistItem[] } | undefined)?.checklist;
   if (!Array.isArray(checklist)) return "data.checklist is required: report every requirement id with status met|unmet|partial and evidence.";
   if (!Value.Check(checklistSchema, checklist)) return `Invalid checklist: ${formatSchemaErrors(checklistSchema, checklist)}`;
@@ -67,6 +96,11 @@ export function requiredChecklistError(ids: readonly string[], data: unknown, re
   if (requireVerification) {
     const unverified = checklist.filter(item => item.status === "met" && !item.verifiedBy?.trim()).map(item => item.id);
     if (unverified.length) return `Checklist items reported met without verifiedBy: ${unverified.join(", ")}. Name the test or check command that asserts each requirement's acceptance and passed, or report the item partial/unmet.`;
+  }
+  // A voluntary checklist need not name a check, but an explicit citation must still be valid.
+  if (ledger) {
+    const invalid = checklistLinks(checklist, ledger).filter(link => link.status === "failed_call" || link.status === "invalid_citation");
+    if (invalid.length) return `Invalid verifiedBy: ${invalid.map(link => `${link.id} (${link.status})`).join(", ")}. Cite a successful check from this assignment (bash: exact command up to 400 characters, or a displayed Tn), not an edit or delegation. Otherwise report partial/unmet.`;
   }
   return undefined;
 }

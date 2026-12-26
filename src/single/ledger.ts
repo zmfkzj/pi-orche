@@ -372,7 +372,7 @@ export function renderTimeoutResume(ledger: TaskLedger, worker: string): string 
   ].join("\n");
 }
 
-const statusOf = (item: LedgerRequirement): string => item.status === "met" && item.verifiedBy ? `met; verified by: ${item.verifiedBy}` : item.status;
+const statusOf = (item: LedgerRequirement): string => item.status === "met" && item.verifiedBy ? `met; worker-reported check: ${item.verifiedBy}` : item.status;
 const decisionLine = (item: LedgerDecision): string => {
   const others = item.readings.filter(reading => reading !== item.chosen);
   return `- a${item.assignment} ${item.id ?? "?"}${item.quote ? ` "${item.quote}"` : ""}: ${item.by === "framer" ? "Framer recommended" : "chose"} "${item.chosen}"${others.length ? ` over ${others.map(reading => `"${reading}"`).join(", ")}` : ""}${item.askUser ? " (needs the user's decision)" : ""}`;

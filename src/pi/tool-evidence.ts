@@ -31,6 +31,8 @@ export interface ToolRecord {
   node?: string;
   /** The command (bash) or path the call worked on, shortened, for matching evidence without a ref. */
   target?: string;
+  /** Never treat a display prefix as an exact command match. */
+  targetTruncated?: true;
   timestamp: number;
 }
 
@@ -78,7 +80,7 @@ export function resetEvidence(session: object, tag: boolean): EvidenceLedger {
 const targetOf = (name: string, input: Record<string, unknown> | undefined): string | undefined => {
   if (!input) return undefined;
   const value = name === "bash" ? input.command : input.path ?? input.file ?? input.pattern;
-  return typeof value === "string" && value.trim() ? value.trim().slice(0, TARGET_CHARS) : undefined;
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
 };
 
 /** Record one finished tool call (the `tool_result` of the session); returns the record. */
@@ -89,7 +91,8 @@ export function recordToolCall(session: object, call: { toolCallId: string; tool
     ref: BOOKKEEPING_TOOLS.has(call.toolName) ? `B${++ledger.bookkeeping}` : `T${++ledger.checks}`,
     toolCallId: call.toolCallId, name: call.toolName, isError: call.isError,
     request: context.request, ...(context.level ? { level: context.level } : {}), atBaseline: context.atBaseline,
-    ...(context.node ? { node: context.node } : {}), ...(target ? { target } : {}), timestamp: Date.now(),
+    ...(context.node ? { node: context.node } : {}), ...(target ? { target: target.slice(0, TARGET_CHARS) } : {}),
+    ...(target && target.length > TARGET_CHARS ? { targetTruncated: true } : {}), timestamp: Date.now(),
   };
   ledger.calls.push(record);
   if (ledger.calls.length > MAX_CALLS) ledger.calls.splice(0, ledger.calls.length - MAX_CALLS);

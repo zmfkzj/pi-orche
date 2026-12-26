@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Clarify consequential external behavior and required API names with a distinguishing example before dependent edits. Delegated user-only decisions use the existing blocked report and same-worker follow-up. Implement checklists now link `verifiedBy` to actual assignment-local calls, reject failed checks and bad explicit citations, and flag unlinked test names as self-reports. See README for the scope and limits.
+
 - Trusted companions can supply an absolute worker entry point on `orche:worker-extensions`. Worker sessions load these alongside `workerExtensions`, including direct-mode sub-workers and plan advisors. No main extension is inherited implicitly.
 
 - **Fix: tool image prunes no longer miss the prompt cache every few turns** (`src/pi/image-context.ts` `IMAGE_CONTEXT_LIMITS.maxImages` 8 → 20; tests `test/pi/image-context.test.ts`, `test/pi/image-context-session.test.ts`, `test/pi/image-cache-anchor.test.ts` (explicit 8 → 4 histories), `test/pi/image-cache-anchor-session.test.ts`, `test/extension/direct.test.ts`; docs/request-size.md, docs/direct-mode.md). A 2026-12-13 direct main session read 300 KB screenshots four at a time, so the 8 → 4 image batch pruned every one or two turns: on Claude each prune rewrote 19–63k tokens after the anchor, and on `cliproxyapi/gemini-4-neon-xhigh` each read only 8,313 of ~171k prompt tokens, since Gemini's implicit cache reads back only a whole earlier request and orche's anchor exists only for Anthropic Messages. Main and workers now prune at 20 images on every API (same 8 MiB byte ceiling and 4 images / 4 MiB low-water mark); replaying that session gives 3 prunes instead of 12. Not above 20: Anthropic limits each image to 2000 px beyond 20 images per request.

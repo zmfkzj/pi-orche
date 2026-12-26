@@ -12,6 +12,8 @@ in ways that cost success or tokens. Three settings come from those findings.
 | 2 already-passing d8 runs lost: an unbounded `npm test` after `git stash` ran 70+ minutes until the 120-minute harness guard; FreeHand's 120 s default bash timeout saved 2 of 3 such runs | a main-session `bash` call without `timeout` gets 120 s | `"bashTimeout": { "enabled": true, "seconds": 120 }` (defaults) |
 | direct's `orche-delegation` section was 446 characters, half of it about delegation tools direct does not carry | one sentence (209 characters): only the external-path contract | — |
 
+Subsequent prompt changes: direct also carries the optional split rule below and a targeted contract check (`src/single/contract.ts`). Before dependent edits, distinguish materially different external behaviors or missing required names with an example. Use the request, authoritative docs and consumers first; ask one question with options only if the user must decide. In an unattended run, state a safe assumption or blocker. The agreed example becomes a regression test. This adds no tools, mandatory review phase or extra agent. The byte counts above are historical.
+
 What stays exactly as it was in direct: the Jev Bash safety review (`bashReview`, [bash-review.ts](../src/extension/bash-review.ts)), the
 output filter and spill of long bash/grep output ([spill.ts](../src/tools/spill.ts), `.orche/artifacts/`), the context warning, and
 `/orche direct <PROMPT>` / `/orche mode direct`. The delegating modes (`single`, `ultra`, `mdsd`), `orche_task` workers, sub-workers and

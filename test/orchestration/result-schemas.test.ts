@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Value } from "typebox/value";
-import { answerResultSchema, checklistSchema, implementResultSchema, orchestrationResultSchemas, requirementIds, requiredChecklistError } from "../../src/orchestration/result-schemas.js";
+import { recordToolCall, resetEvidence } from "../../src/pi/tool-evidence.js";
+import { answerResultSchema, checklistLinks, checklistSchema, implementResultSchema, orchestrationResultSchemas, requirementIds, requiredChecklistError } from "../../src/orchestration/result-schemas.js";
 
 describe.each(["game-asset", "video"])("%s result schema", kind => {
   const contract = orchestrationResultSchemas[kind]!;
@@ -47,6 +48,37 @@ describe("implement/answer checklist contract", () => {
     expect(requiredChecklistError(["R1"], { checklist }, true)).toContain("reported met without verifiedBy: R1");
     expect(requiredChecklistError(["R1"], { checklist: [{ ...checklist[0], verifiedBy: "node --test test/a.test.mjs" }] }, true)).toBeUndefined();
     expect(requiredChecklistError(["R1"], { checklist: [{ id: "R1", status: "partial", evidence: "no test yet" }] }, true)).toBeUndefined();
+  });
+  it("links exact commands and displayed check refs, not substrings, writes, failed retries or an earlier assignment", () => {
+    const session = {};
+    const ledger = resetEvidence(session, true);
+    const cite = (verifiedBy: string) => [{ id: "R1", status: "met" as const, evidence: "checked", verifiedBy }];
+    const link = (text: string) => checklistLinks(cite(text), ledger)[0];
+    const gate = (text: string) => requiredChecklistError(["R1"], { checklist: cite(text) }, true, ledger);
+    const run = (toolName: string, command = "", isError = false) => recordToolCall(session, {
+      toolCallId: `id${ledger.calls.length}`, toolName, input: { command }, isError,
+    }, { request: 1, atBaseline: true });
+    run("bash", "npm test -- --run");
+    expect(link("npm test -- --run")).toEqual({ id: "R1", status: "linked", ref: "T1" });
+    expect(gate("[orche ref T1]")).toBeUndefined();
+    expect(gate("bash: npm test")).toContain("invalid_citation");
+    expect(gate("T99")).toContain("invalid_citation");
+    expect(requiredChecklistError([], { checklist }, false, ledger)).toBeUndefined();
+    expect(requiredChecklistError([], { checklist: cite("T99") }, false, ledger)).toContain("invalid_citation");
+    expect(link("npm test")).toEqual({ id: "R1", status: "unlinked" });
+    run("write");
+    expect(gate("T2")).toContain("invalid_citation");
+    run("bash", "npm test -- --run", true);
+    expect(gate("T3")).toContain("failed_call");
+    expect(gate("npm test -- --run")).toContain("failed_call");
+    run("bash", "npm test -- --run");
+    expect(link("bash: npm test -- --run")).toMatchObject({ status: "linked", ref: "T4" });
+    run("bash", "x".repeat(401));
+    expect(gate(`bash: ${"x".repeat(400)}`)).toContain("invalid_citation");
+    resetEvidence(session, false);
+    expect(gate("bash: npm test -- --run")).toContain("invalid_citation");
+    run("read");
+    expect(gate("T1")).toContain("invalid_citation");
   });
   it("validates reported ambiguities", () => {
     const verified = [{ ...checklist[0], verifiedBy: "node --test" }];
